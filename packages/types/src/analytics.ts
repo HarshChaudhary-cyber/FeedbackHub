@@ -150,6 +150,7 @@ export interface QuestionVersionAnalytics {
   answeredRespondents: number;
   textMetrics?: TextQuestionMetrics;
   ratingMetrics?: RatingQuestionMetrics;
+  ratingScales?: RatingScaleBreakdown[];
   choiceMetrics?: ChoiceQuestionMetrics;
   yesNoMetrics?: YesNoQuestionMetrics;
 }

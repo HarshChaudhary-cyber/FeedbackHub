@@ -268,87 +268,174 @@ export class AnalyticsService {
         where: windowWhere,
       });
 
-      // Query only rating answers in the date window (avoid loading entire response history)
-      const ratingAnswers = await tx.feedbackAnswer.findMany({
-        where: {
-          response: windowWhere,
-          questionType: { in: ['RATING', 'CSAT', 'NPS', 'LIKERT_SCALE'] },
-        },
-        select: {
-          numberValue: true,
-          validationRulesSnapshot: true,
-          questionVersionSnapshot: true,
-          question: {
-            select: {
-              validationRules: true,
-            },
-          },
-        },
-      });
-
-      // Group rating answers strictly by verified historical scale: "min-max"
-      const scaleMap = new Map<
-        string,
-        {
-          minRating: number;
-          maxRating: number;
-          count: number;
-          sum: number;
-          distMap: Map<number, number>;
-        }
-      >();
-
+      let ratingScales: RatingScaleBreakdown[] = [];
       let totalValidRatingCount = 0;
 
-      for (const ans of ratingAnswers) {
-        const scale = this.resolveAnswerRatingScale(ans);
-        if (!scale.verified) {
-          // Unverified legacy scale: do NOT mix into known verified scales
-          continue;
+      if (!this.prisma.isInMemory) {
+        // Complete database-side aggregation for rating answers in PostgreSQL
+        const formFilter = query.formId
+          ? Prisma.sql`AND r."formId" = ${query.formId}::uuid`
+          : Prisma.empty;
+
+        const rawRatingRows = await (tx as any).$queryRaw<any[]>`
+          SELECT 
+            (a."validationRulesSnapshot"->>'minRating')::int AS "minRating",
+            (a."validationRulesSnapshot"->>'maxRating')::int AS "maxRating",
+            ROUND(a."numberValue")::int AS score,
+            COUNT(*)::int AS count,
+            SUM(a."numberValue")::float AS sum
+          FROM "FeedbackAnswer" a
+          JOIN "FeedbackResponse" r ON r.id = a."responseId"
+          WHERE r."companyId" = ${companyId}::uuid
+            AND r."submittedAt" >= ${effectiveStart}
+            AND r."submittedAt" <= ${effectiveEnd}
+            ${formFilter}
+            AND a."questionType" IN ('RATING', 'CSAT', 'NPS', 'LIKERT_SCALE')
+            AND a."validationRulesSnapshot" IS NOT NULL
+            AND a."validationRulesSnapshot" ? 'minRating'
+            AND a."validationRulesSnapshot" ? 'maxRating'
+            AND a."numberValue" IS NOT NULL
+            AND a."numberValue" >= (a."validationRulesSnapshot"->>'minRating')::numeric
+            AND a."numberValue" <= (a."validationRulesSnapshot"->>'maxRating')::numeric
+          GROUP BY 1, 2, 3
+          ORDER BY 1, 2, 3
+        `;
+
+        const scaleMap = new Map<
+          string,
+          {
+            minRating: number;
+            maxRating: number;
+            count: number;
+            sum: number;
+            distMap: Map<number, number>;
+          }
+        >();
+
+        for (const row of rawRatingRows) {
+          const minRating = Number(row.minRating);
+          const maxRating = Number(row.maxRating);
+          const score = Number(row.score);
+          const count = Number(row.count) || 0;
+          const sum = Number(row.sum) || 0;
+          const scaleKey = `${minRating}-${maxRating}`;
+
+          if (!scaleMap.has(scaleKey)) {
+            const dist = new Map<number, number>();
+            for (let r = minRating; r <= maxRating; r++) dist.set(r, 0);
+            scaleMap.set(scaleKey, {
+              minRating,
+              maxRating,
+              count: 0,
+              sum: 0,
+              distMap: dist,
+            });
+          }
+
+          const scaleEntry = scaleMap.get(scaleKey)!;
+          scaleEntry.count += count;
+          scaleEntry.sum += sum;
+          scaleEntry.distMap.set(score, (scaleEntry.distMap.get(score) || 0) + count);
+          totalValidRatingCount += count;
         }
 
-        if (!this.isValidRatingValue(ans.numberValue, scale.minRating, scale.maxRating)) {
-          continue;
+        ratingScales = Array.from(scaleMap.values()).map((s) => {
+          const avg = s.count > 0 ? Math.round((s.sum / s.count) * 100) / 100 : 0;
+          const distribution: RatingScoreDistribution[] = [];
+          for (let r = s.minRating; r <= s.maxRating; r++) {
+            const cnt = s.distMap.get(r) || 0;
+            const pct = s.count > 0 ? Math.round((cnt / s.count) * 10000) / 100 : 0;
+            distribution.push({ rating: r, count: cnt, percentage: pct });
+          }
+          return {
+            minRating: s.minRating,
+            maxRating: s.maxRating,
+            averageRating: avg,
+            count: s.count,
+            distribution,
+          };
+        });
+      } else {
+        // Fallback for in-memory unit tests
+        const ratingAnswers = await tx.feedbackAnswer.findMany({
+          where: {
+            response: windowWhere,
+            questionType: { in: ['RATING', 'CSAT', 'NPS', 'LIKERT_SCALE'] },
+          },
+          select: {
+            numberValue: true,
+            validationRulesSnapshot: true,
+            questionVersionSnapshot: true,
+            question: {
+              select: {
+                validationRules: true,
+              },
+            },
+          },
+        });
+
+        // Group rating answers strictly by verified historical scale: "min-max"
+        const scaleMap = new Map<
+          string,
+          {
+            minRating: number;
+            maxRating: number;
+            count: number;
+            sum: number;
+            distMap: Map<number, number>;
+          }
+        >();
+
+        for (const ans of ratingAnswers) {
+          const scale = this.resolveAnswerRatingScale(ans);
+          if (!scale.verified) {
+            // Unverified legacy scale: do NOT mix into known verified scales
+            continue;
+          }
+
+          if (!this.isValidRatingValue(ans.numberValue, scale.minRating, scale.maxRating)) {
+            continue;
+          }
+
+          const scaleKey = `${scale.minRating}-${scale.maxRating}`;
+          if (!scaleMap.has(scaleKey)) {
+            const dist = new Map<number, number>();
+            for (let r = scale.minRating; r <= scale.maxRating; r++) dist.set(r, 0);
+            scaleMap.set(scaleKey, {
+              minRating: scale.minRating,
+              maxRating: scale.maxRating,
+              count: 0,
+              sum: 0,
+              distMap: dist,
+            });
+          }
+
+          const scaleEntry = scaleMap.get(scaleKey)!;
+          const score = Math.round(ans.numberValue!);
+          scaleEntry.count++;
+          scaleEntry.sum += ans.numberValue!;
+          scaleEntry.distMap.set(score, (scaleEntry.distMap.get(score) || 0) + 1);
+          totalValidRatingCount++;
         }
 
-        const scaleKey = `${scale.minRating}-${scale.maxRating}`;
-        if (!scaleMap.has(scaleKey)) {
-          const dist = new Map<number, number>();
-          for (let r = scale.minRating; r <= scale.maxRating; r++) dist.set(r, 0);
-          scaleMap.set(scaleKey, {
-            minRating: scale.minRating,
-            maxRating: scale.maxRating,
-            count: 0,
-            sum: 0,
-            distMap: dist,
-          });
-        }
-
-        const scaleEntry = scaleMap.get(scaleKey)!;
-        const score = Math.round(ans.numberValue!);
-        scaleEntry.count++;
-        scaleEntry.sum += ans.numberValue!;
-        scaleEntry.distMap.set(score, (scaleEntry.distMap.get(score) || 0) + 1);
-        totalValidRatingCount++;
+        // Format scale breakdowns
+        ratingScales = Array.from(scaleMap.values()).map((s) => {
+          const avg = s.count > 0 ? Math.round((s.sum / s.count) * 100) / 100 : 0;
+          const distribution: RatingScoreDistribution[] = [];
+          for (let r = s.minRating; r <= s.maxRating; r++) {
+            const cnt = s.distMap.get(r) || 0;
+            const pct = s.count > 0 ? Math.round((cnt / s.count) * 10000) / 100 : 0;
+            distribution.push({ rating: r, count: cnt, percentage: pct });
+          }
+          return {
+            minRating: s.minRating,
+            maxRating: s.maxRating,
+            averageRating: avg,
+            count: s.count,
+            distribution,
+          };
+        });
       }
-
-      // Format scale breakdowns
-      const ratingScales: RatingScaleBreakdown[] = Array.from(scaleMap.values()).map((s) => {
-        const avg = s.count > 0 ? Math.round((s.sum / s.count) * 100) / 100 : 0;
-        const distribution: RatingScoreDistribution[] = [];
-        for (let r = s.minRating; r <= s.maxRating; r++) {
-          const cnt = s.distMap.get(r) || 0;
-          const pct = s.count > 0 ? Math.round((cnt / s.count) * 10000) / 100 : 0;
-          distribution.push({ rating: r, count: cnt, percentage: pct });
-        }
-        return {
-          minRating: s.minRating,
-          maxRating: s.maxRating,
-          averageRating: avg,
-          count: s.count,
-          distribution,
-        };
-      });
 
       // Rating scale correctness:
       // If exactly 1 scale is present, return averageRating and ratingScale.
@@ -381,46 +468,85 @@ export class AnalyticsService {
         where: prevWindowWhere,
       });
 
-      const prevRatingAnswers = await tx.feedbackAnswer.findMany({
-        where: {
-          response: prevWindowWhere,
-          questionType: { in: ['RATING', 'CSAT', 'NPS', 'LIKERT_SCALE'] },
-        },
-        select: {
-          numberValue: true,
-          validationRulesSnapshot: true,
-          questionVersionSnapshot: true,
-          question: {
-            select: {
-              validationRules: true,
+      let prevAverageRating: number | null = null;
+      let prevPeriodScaleKey: string | null = null;
+
+      if (!this.prisma.isInMemory) {
+        const formFilter = query.formId
+          ? Prisma.sql`AND r."formId" = ${query.formId}::uuid`
+          : Prisma.empty;
+
+        const prevRawRows = await (tx as any).$queryRaw<any[]>`
+          SELECT 
+            (a."validationRulesSnapshot"->>'minRating')::int AS "minRating",
+            (a."validationRulesSnapshot"->>'maxRating')::int AS "maxRating",
+            COUNT(*)::int AS count,
+            SUM(a."numberValue")::float AS sum
+          FROM "FeedbackAnswer" a
+          JOIN "FeedbackResponse" r ON r.id = a."responseId"
+          WHERE r."companyId" = ${companyId}::uuid
+            AND r."submittedAt" >= ${prevStart}
+            AND r."submittedAt" <= ${prevEnd}
+            ${formFilter}
+            AND a."questionType" IN ('RATING', 'CSAT', 'NPS', 'LIKERT_SCALE')
+            AND a."validationRulesSnapshot" IS NOT NULL
+            AND a."validationRulesSnapshot" ? 'minRating'
+            AND a."validationRulesSnapshot" ? 'maxRating'
+            AND a."numberValue" IS NOT NULL
+            AND a."numberValue" >= (a."validationRulesSnapshot"->>'minRating')::numeric
+            AND a."numberValue" <= (a."validationRulesSnapshot"->>'maxRating')::numeric
+          GROUP BY 1, 2
+        `;
+
+        if (prevRawRows.length === 1) {
+          const single = prevRawRows[0];
+          const cnt = Number(single.count) || 0;
+          const sm = Number(single.sum) || 0;
+          prevAverageRating = cnt > 0 ? Math.round((sm / cnt) * 100) / 100 : null;
+          prevPeriodScaleKey = `${single.minRating}-${single.maxRating}`;
+        }
+      } else {
+        const prevRatingAnswers = await tx.feedbackAnswer.findMany({
+          where: {
+            response: prevWindowWhere,
+            questionType: { in: ['RATING', 'CSAT', 'NPS', 'LIKERT_SCALE'] },
+          },
+          select: {
+            numberValue: true,
+            validationRulesSnapshot: true,
+            questionVersionSnapshot: true,
+            question: {
+              select: {
+                validationRules: true,
+              },
             },
           },
-        },
-      });
+        });
 
-      const prevScaleMap = new Map<string, { count: number; sum: number }>();
-      for (const ans of prevRatingAnswers) {
-        const scale = this.resolveAnswerRatingScale(ans);
-        if (!scale.verified) continue;
+        const prevScaleMap = new Map<string, { count: number; sum: number }>();
+        for (const ans of prevRatingAnswers) {
+          const scale = this.resolveAnswerRatingScale(ans);
+          if (!scale.verified) continue;
 
-        if (!this.isValidRatingValue(ans.numberValue, scale.minRating, scale.maxRating)) {
-          continue;
+          if (!this.isValidRatingValue(ans.numberValue, scale.minRating, scale.maxRating)) {
+            continue;
+          }
+
+          const scaleKey = `${scale.minRating}-${scale.maxRating}`;
+          if (!prevScaleMap.has(scaleKey)) {
+            prevScaleMap.set(scaleKey, { count: 0, sum: 0 });
+          }
+          const entry = prevScaleMap.get(scaleKey)!;
+          entry.count++;
+          entry.sum += ans.numberValue!;
         }
 
-        const scaleKey = `${scale.minRating}-${scale.maxRating}`;
-        if (!prevScaleMap.has(scaleKey)) {
-          prevScaleMap.set(scaleKey, { count: 0, sum: 0 });
+        if (prevScaleMap.size === 1) {
+          const single = Array.from(prevScaleMap.values())[0];
+          prevAverageRating =
+            single.count > 0 ? Math.round((single.sum / single.count) * 100) / 100 : null;
+          prevPeriodScaleKey = Array.from(prevScaleMap.keys())[0];
         }
-        const entry = prevScaleMap.get(scaleKey)!;
-        entry.count++;
-        entry.sum += ans.numberValue!;
-      }
-
-      let prevAverageRating: number | null = null;
-      if (prevScaleMap.size === 1) {
-        const single = Array.from(prevScaleMap.values())[0];
-        prevAverageRating =
-          single.count > 0 ? Math.round((single.sum / single.count) * 100) / 100 : null;
       }
 
       let responseChangePercentage: number | null = null;
@@ -437,9 +563,8 @@ export class AnalyticsService {
         averageRating !== null &&
         prevAverageRating !== null &&
         ratingScales.length === 1 &&
-        prevScaleMap.size === 1 &&
-        ratingScales[0].minRating + '-' + ratingScales[0].maxRating ===
-          Array.from(prevScaleMap.keys())[0]
+        prevPeriodScaleKey !== null &&
+        ratingScales[0].minRating + '-' + ratingScales[0].maxRating === prevPeriodScaleKey
       ) {
         ratingChange = Math.round((averageRating - prevAverageRating) * 100) / 100;
       }
@@ -513,29 +638,6 @@ export class AnalyticsService {
       if (query.formId) {
         where.formId = query.formId;
       }
-
-      const responses = await tx.feedbackResponse.findMany({
-        where,
-        select: {
-          id: true,
-          submittedAt: true,
-          answers: {
-            where: {
-              questionType: { in: ['RATING', 'CSAT', 'NPS', 'LIKERT_SCALE'] },
-            },
-            select: {
-              numberValue: true,
-              validationRulesSnapshot: true,
-              questionVersionSnapshot: true,
-              question: {
-                select: {
-                  validationRules: true,
-                },
-              },
-            },
-          },
-        },
-      });
 
       // Helper to generate ISO bucket date keys using UTC
       const formatBucketKey = (d: Date): string => {
@@ -642,47 +744,174 @@ export class AnalyticsService {
 
       // Track all distinct verified scales observed anywhere across the entire query period
       const allPeriodScalesMap = new Map<string, { minRating: number; maxRating: number }>();
+      let totalResponses = 0;
 
-      // Populate buckets
-      for (const resp of responses) {
-        const subDate =
-          resp.submittedAt instanceof Date ? resp.submittedAt : new Date(resp.submittedAt);
-        const key = formatBucketKey(subDate);
-        const bucket = bucketsMap.get(key);
-        if (bucket) {
-          bucket.count++;
-          if (resp.answers && Array.isArray(resp.answers)) {
-            for (const ans of resp.answers) {
-              const scale = this.resolveAnswerRatingScale(ans);
-              if (!scale.verified) continue;
+      if (!this.prisma.isInMemory) {
+        // Complete database-side aggregation for trends in PostgreSQL
+        const formFilter = query.formId
+          ? Prisma.sql`AND r."formId" = ${query.formId}::uuid`
+          : Prisma.empty;
 
-              if (!this.isValidRatingValue(ans.numberValue, scale.minRating, scale.maxRating)) {
-                continue;
-              }
+        const countRes = await (tx as any).$queryRaw<any[]>`
+          SELECT COUNT(*)::int AS count
+          FROM "FeedbackResponse" r
+          WHERE r."companyId" = ${companyId}::uuid
+            AND r."submittedAt" >= ${effectiveStart}
+            AND r."submittedAt" <= ${effectiveEnd}
+            ${formFilter}
+        `;
+        totalResponses = Number(countRes[0]?.count) || 0;
 
-              const scaleKey = `${scale.minRating}-${scale.maxRating}`;
-              allPeriodScalesMap.set(scaleKey, {
-                minRating: scale.minRating,
-                maxRating: scale.maxRating,
+        const bucketCounts = await (tx as any).$queryRaw<any[]>`
+          SELECT 
+            CASE 
+              WHEN ${interval} = 'month' THEN to_char(date_trunc('month', r."submittedAt" AT TIME ZONE 'UTC'), 'YYYY-MM-01')
+              WHEN ${interval} = 'week' THEN to_char(date_trunc('week', r."submittedAt" AT TIME ZONE 'UTC'), 'YYYY-MM-DD')
+              ELSE to_char(r."submittedAt" AT TIME ZONE 'UTC', 'YYYY-MM-DD')
+            END AS bucket_key,
+            COUNT(*)::int AS count
+          FROM "FeedbackResponse" r
+          WHERE r."companyId" = ${companyId}::uuid
+            AND r."submittedAt" >= ${effectiveStart}
+            AND r."submittedAt" <= ${effectiveEnd}
+            ${formFilter}
+          GROUP BY 1
+        `;
+
+        for (const bc of bucketCounts) {
+          const key = String(bc.bucket_key);
+          const b = bucketsMap.get(key);
+          if (b) {
+            b.count = Number(bc.count) || 0;
+          }
+        }
+
+        const bucketRatings = await (tx as any).$queryRaw<any[]>`
+          SELECT 
+            CASE 
+              WHEN ${interval} = 'month' THEN to_char(date_trunc('month', r."submittedAt" AT TIME ZONE 'UTC'), 'YYYY-MM-01')
+              WHEN ${interval} = 'week' THEN to_char(date_trunc('week', r."submittedAt" AT TIME ZONE 'UTC'), 'YYYY-MM-DD')
+              ELSE to_char(r."submittedAt" AT TIME ZONE 'UTC', 'YYYY-MM-DD')
+            END AS bucket_key,
+            (a."validationRulesSnapshot"->>'minRating')::int AS "minRating",
+            (a."validationRulesSnapshot"->>'maxRating')::int AS "maxRating",
+            ROUND(a."numberValue")::int AS score,
+            COUNT(*)::int AS count,
+            SUM(a."numberValue")::float AS sum
+          FROM "FeedbackAnswer" a
+          JOIN "FeedbackResponse" r ON r.id = a."responseId"
+          WHERE r."companyId" = ${companyId}::uuid
+            AND r."submittedAt" >= ${effectiveStart}
+            AND r."submittedAt" <= ${effectiveEnd}
+            ${formFilter}
+            AND a."questionType" IN ('RATING', 'CSAT', 'NPS', 'LIKERT_SCALE')
+            AND a."validationRulesSnapshot" IS NOT NULL
+            AND a."validationRulesSnapshot" ? 'minRating'
+            AND a."validationRulesSnapshot" ? 'maxRating'
+            AND a."numberValue" IS NOT NULL
+            AND a."numberValue" >= (a."validationRulesSnapshot"->>'minRating')::numeric
+            AND a."numberValue" <= (a."validationRulesSnapshot"->>'maxRating')::numeric
+          GROUP BY 1, 2, 3, 4
+          ORDER BY 1, 2, 3, 4
+        `;
+
+        for (const br of bucketRatings) {
+          const key = String(br.bucket_key);
+          const minRating = Number(br.minRating);
+          const maxRating = Number(br.maxRating);
+          const score = Number(br.score);
+          const count = Number(br.count) || 0;
+          const sum = Number(br.sum) || 0;
+
+          const scaleKey = `${minRating}-${maxRating}`;
+          allPeriodScalesMap.set(scaleKey, { minRating, maxRating });
+
+          const bucket = bucketsMap.get(key);
+          if (bucket) {
+            if (!bucket.scaleMap.has(scaleKey)) {
+              const dist = new Map<number, number>();
+              for (let r = minRating; r <= maxRating; r++) dist.set(r, 0);
+              bucket.scaleMap.set(scaleKey, {
+                min: minRating,
+                max: maxRating,
+                count: 0,
+                sum: 0,
+                distMap: dist,
               });
+            }
 
-              if (!bucket.scaleMap.has(scaleKey)) {
-                const dist = new Map<number, number>();
-                for (let r = scale.minRating; r <= scale.maxRating; r++) dist.set(r, 0);
-                bucket.scaleMap.set(scaleKey, {
-                  min: scale.minRating,
-                  max: scale.maxRating,
-                  count: 0,
-                  sum: 0,
-                  distMap: dist,
+            const s = bucket.scaleMap.get(scaleKey)!;
+            s.count += count;
+            s.sum += sum;
+            s.distMap.set(score, (s.distMap.get(score) || 0) + count);
+          }
+        }
+      } else {
+        // Fallback for in-memory unit tests
+        const responses = await tx.feedbackResponse.findMany({
+          where,
+          select: {
+            id: true,
+            submittedAt: true,
+            answers: {
+              where: {
+                questionType: { in: ['RATING', 'CSAT', 'NPS', 'LIKERT_SCALE'] },
+              },
+              select: {
+                numberValue: true,
+                validationRulesSnapshot: true,
+                questionVersionSnapshot: true,
+                question: {
+                  select: {
+                    validationRules: true,
+                  },
+                },
+              },
+            },
+          },
+        });
+        totalResponses = responses.length;
+
+        for (const resp of responses) {
+          const subDate =
+            resp.submittedAt instanceof Date ? resp.submittedAt : new Date(resp.submittedAt);
+          const key = formatBucketKey(subDate);
+          const bucket = bucketsMap.get(key);
+          if (bucket) {
+            bucket.count++;
+            if (resp.answers && Array.isArray(resp.answers)) {
+              for (const ans of resp.answers) {
+                const scale = this.resolveAnswerRatingScale(ans);
+                if (!scale.verified) continue;
+
+                if (!this.isValidRatingValue(ans.numberValue, scale.minRating, scale.maxRating)) {
+                  continue;
+                }
+
+                const scaleKey = `${scale.minRating}-${scale.maxRating}`;
+                allPeriodScalesMap.set(scaleKey, {
+                  minRating: scale.minRating,
+                  maxRating: scale.maxRating,
                 });
-              }
 
-              const s = bucket.scaleMap.get(scaleKey)!;
-              const score = Math.round(ans.numberValue!);
-              s.count++;
-              s.sum += ans.numberValue!;
-              s.distMap.set(score, (s.distMap.get(score) || 0) + 1);
+                if (!bucket.scaleMap.has(scaleKey)) {
+                  const dist = new Map<number, number>();
+                  for (let r = scale.minRating; r <= scale.maxRating; r++) dist.set(r, 0);
+                  bucket.scaleMap.set(scaleKey, {
+                    min: scale.minRating,
+                    max: scale.maxRating,
+                    count: 0,
+                    sum: 0,
+                    distMap: dist,
+                  });
+                }
+
+                const s = bucket.scaleMap.get(scaleKey)!;
+                const score = Math.round(ans.numberValue!);
+                s.count++;
+                s.sum += ans.numberValue!;
+                s.distMap.set(score, (s.distMap.get(score) || 0) + 1);
+              }
             }
           }
         }
@@ -745,7 +974,7 @@ export class AnalyticsService {
         endDate: effectiveEnd.toISOString(),
         formId: query.formId ?? null,
         buckets,
-        totalResponses: responses.length,
+        totalResponses,
         ratingScales: distinctPeriodScales.length > 0 ? distinctPeriodScales : undefined,
       };
     });
@@ -786,37 +1015,6 @@ export class AnalyticsService {
         responseWhere.formId = query.formId;
       }
 
-      const responses = await tx.feedbackResponse.findMany({
-        where: responseWhere,
-        select: {
-          id: true,
-          formId: true,
-          form: {
-            select: {
-              title: true,
-            },
-          },
-          answers: {
-            where: {
-              questionType: { in: ['RATING', 'CSAT', 'NPS', 'LIKERT_SCALE'] },
-            },
-            select: {
-              questionId: true,
-              questionTitle: true,
-              numberValue: true,
-              validationRulesSnapshot: true,
-              questionVersionSnapshot: true,
-              question: {
-                select: {
-                  title: true,
-                  validationRules: true,
-                },
-              },
-            },
-          },
-        },
-      });
-
       // Aggregate rating answers by scale and by question
       const scaleAgg = new Map<
         string,
@@ -846,26 +1044,56 @@ export class AnalyticsService {
 
       let totalRatingsCount = 0;
 
-      for (const resp of responses) {
-        if (!resp.answers || !Array.isArray(resp.answers)) continue;
+      if (!this.prisma.isInMemory) {
+        // Complete database-side aggregation for ratings in PostgreSQL
+        const formFilter = query.formId
+          ? Prisma.sql`AND r."formId" = ${query.formId}::uuid`
+          : Prisma.empty;
 
-        for (const ans of resp.answers) {
-          const scale = this.resolveAnswerRatingScale(ans);
-          if (!scale.verified) continue;
+        const rawRatingRows = await (tx as any).$queryRaw<any[]>`
+          SELECT 
+            a."questionId",
+            COALESCE(a."questionTitle", q.title, 'Rating Question') AS "questionTitle",
+            r."formId",
+            COALESCE(f.title, 'Feedback Form') AS "formTitle",
+            (a."validationRulesSnapshot"->>'minRating')::int AS "minRating",
+            (a."validationRulesSnapshot"->>'maxRating')::int AS "maxRating",
+            ROUND(a."numberValue")::int AS score,
+            COUNT(*)::int AS count,
+            SUM(a."numberValue")::float AS sum
+          FROM "FeedbackAnswer" a
+          JOIN "FeedbackResponse" r ON r.id = a."responseId"
+          LEFT JOIN "FeedbackForm" f ON f.id = r."formId"
+          LEFT JOIN "FormQuestion" q ON q.id = a."questionId"
+          WHERE r."companyId" = ${companyId}::uuid
+            AND r."submittedAt" >= ${effectiveStart}
+            AND r."submittedAt" <= ${effectiveEnd}
+            ${formFilter}
+            AND a."questionType" IN ('RATING', 'CSAT', 'NPS', 'LIKERT_SCALE')
+            AND a."validationRulesSnapshot" IS NOT NULL
+            AND a."validationRulesSnapshot" ? 'minRating'
+            AND a."validationRulesSnapshot" ? 'maxRating'
+            AND a."numberValue" IS NOT NULL
+            AND a."numberValue" >= (a."validationRulesSnapshot"->>'minRating')::numeric
+            AND a."numberValue" <= (a."validationRulesSnapshot"->>'maxRating')::numeric
+          GROUP BY 1, 2, 3, 4, 5, 6, 7
+          ORDER BY "minRating", "maxRating", score
+        `;
 
-          if (!this.isValidRatingValue(ans.numberValue, scale.minRating, scale.maxRating)) {
-            continue;
-          }
-
-          const score = Math.round(ans.numberValue!);
-          const scaleKey = `${scale.minRating}-${scale.maxRating}`;
+        for (const row of rawRatingRows) {
+          const minRating = Number(row.minRating);
+          const maxRating = Number(row.maxRating);
+          const score = Number(row.score);
+          const count = Number(row.count) || 0;
+          const sum = Number(row.sum) || 0;
+          const scaleKey = `${minRating}-${maxRating}`;
 
           if (!scaleAgg.has(scaleKey)) {
             const dist = new Map<number, number>();
-            for (let r = scale.minRating; r <= scale.maxRating; r++) dist.set(r, 0);
+            for (let r = minRating; r <= maxRating; r++) dist.set(r, 0);
             scaleAgg.set(scaleKey, {
-              minRating: scale.minRating,
-              maxRating: scale.maxRating,
+              minRating,
+              maxRating,
               count: 0,
               sum: 0,
               distributionMap: dist,
@@ -873,22 +1101,21 @@ export class AnalyticsService {
           }
 
           const scaleData = scaleAgg.get(scaleKey)!;
-          scaleData.count++;
-          scaleData.sum += ans.numberValue!;
-          scaleData.distributionMap.set(score, (scaleData.distributionMap.get(score) || 0) + 1);
+          scaleData.count += count;
+          scaleData.sum += sum;
+          scaleData.distributionMap.set(score, (scaleData.distributionMap.get(score) || 0) + count);
 
-          // By question tracking: isolated by questionId AND historical scale
-          const qKey = `${ans.questionId}_${scaleKey}`;
+          const qKey = `${row.questionId}_${scaleKey}`;
           if (!questionAgg.has(qKey)) {
             const dist = new Map<number, number>();
-            for (let r = scale.minRating; r <= scale.maxRating; r++) dist.set(r, 0);
+            for (let r = minRating; r <= maxRating; r++) dist.set(r, 0);
             questionAgg.set(qKey, {
-              questionId: ans.questionId,
-              questionTitle: ans.questionTitle || ans.question?.title || 'Rating Question',
-              formId: resp.formId,
-              formTitle: resp.form?.title || 'Feedback Form',
-              minRating: scale.minRating,
-              maxRating: scale.maxRating,
+              questionId: row.questionId,
+              questionTitle: row.questionTitle,
+              formId: row.formId,
+              formTitle: row.formTitle,
+              minRating,
+              maxRating,
               count: 0,
               sum: 0,
               distributionMap: dist,
@@ -896,11 +1123,101 @@ export class AnalyticsService {
           }
 
           const qData = questionAgg.get(qKey)!;
-          qData.count++;
-          qData.sum += ans.numberValue!;
-          qData.distributionMap.set(score, (qData.distributionMap.get(score) || 0) + 1);
+          qData.count += count;
+          qData.sum += sum;
+          qData.distributionMap.set(score, (qData.distributionMap.get(score) || 0) + count);
 
-          totalRatingsCount++;
+          totalRatingsCount += count;
+        }
+      } else {
+        // Fallback for in-memory unit tests
+        const responses = await tx.feedbackResponse.findMany({
+          where: responseWhere,
+          select: {
+            id: true,
+            formId: true,
+            form: {
+              select: {
+                title: true,
+              },
+            },
+            answers: {
+              where: {
+                questionType: { in: ['RATING', 'CSAT', 'NPS', 'LIKERT_SCALE'] },
+              },
+              select: {
+                questionId: true,
+                questionTitle: true,
+                numberValue: true,
+                validationRulesSnapshot: true,
+                questionVersionSnapshot: true,
+                question: {
+                  select: {
+                    title: true,
+                    validationRules: true,
+                  },
+                },
+              },
+            },
+          },
+        });
+
+        for (const resp of responses) {
+          if (!resp.answers || !Array.isArray(resp.answers)) continue;
+
+          for (const ans of resp.answers) {
+            const scale = this.resolveAnswerRatingScale(ans);
+            if (!scale.verified) continue;
+
+            if (!this.isValidRatingValue(ans.numberValue, scale.minRating, scale.maxRating)) {
+              continue;
+            }
+
+            const score = Math.round(ans.numberValue!);
+            const scaleKey = `${scale.minRating}-${scale.maxRating}`;
+
+            if (!scaleAgg.has(scaleKey)) {
+              const dist = new Map<number, number>();
+              for (let r = scale.minRating; r <= scale.maxRating; r++) dist.set(r, 0);
+              scaleAgg.set(scaleKey, {
+                minRating: scale.minRating,
+                maxRating: scale.maxRating,
+                count: 0,
+                sum: 0,
+                distributionMap: dist,
+              });
+            }
+
+            const scaleData = scaleAgg.get(scaleKey)!;
+            scaleData.count++;
+            scaleData.sum += ans.numberValue!;
+            scaleData.distributionMap.set(score, (scaleData.distributionMap.get(score) || 0) + 1);
+
+            // By question tracking: isolated by questionId AND historical scale
+            const qKey = `${ans.questionId}_${scaleKey}`;
+            if (!questionAgg.has(qKey)) {
+              const dist = new Map<number, number>();
+              for (let r = scale.minRating; r <= scale.maxRating; r++) dist.set(r, 0);
+              questionAgg.set(qKey, {
+                questionId: ans.questionId,
+                questionTitle: ans.questionTitle || ans.question?.title || 'Rating Question',
+                formId: resp.formId,
+                formTitle: resp.form?.title || 'Feedback Form',
+                minRating: scale.minRating,
+                maxRating: scale.maxRating,
+                count: 0,
+                sum: 0,
+                distributionMap: dist,
+              });
+            }
+
+            const qData = questionAgg.get(qKey)!;
+            qData.count++;
+            qData.sum += ans.numberValue!;
+            qData.distributionMap.set(score, (qData.distributionMap.get(score) || 0) + 1);
+
+            totalRatingsCount++;
+          }
         }
       }
 
@@ -1084,10 +1401,6 @@ export class AnalyticsService {
 
         // Build version analytics breakdown
         const versions: QuestionVersionAnalytics[] = [];
-        const scaleBreakdownsMap = new Map<
-          string,
-          { minRating: number; maxRating: number; count: number; sum: number; distMap: Map<number, number> }
-        >();
 
         for (const [, vAnswers] of versionGroups.entries()) {
           const sample = vAnswers[0];
@@ -1150,26 +1463,26 @@ export class AnalyticsService {
                 validCount > 0 ? Math.round((totalLen / validCount) * 10) / 10 : 0,
             };
           } else if (['RATING', 'CSAT', 'NPS', 'LIKERT_SCALE'].includes(histType)) {
-            let sum = 0;
-            let count = 0;
             let minR = 1;
             let maxR = 5;
             const distMap = new Map<number, number>();
+            const vScaleBreakdownsMap = new Map<
+              string,
+              { minRating: number; maxRating: number; count: number; sum: number; distMap: Map<number, number> }
+            >();
 
             for (const ans of vAnswers) {
               const sc = this.resolveAnswerRatingScale(ans);
               if (sc.verified && this.isValidRatingValue(ans.numberValue, sc.minRating, sc.maxRating)) {
                 minR = sc.minRating;
                 maxR = sc.maxRating;
-                sum += ans.numberValue!;
-                count++;
                 const scKey = `${minR}-${maxR}`;
-                if (!scaleBreakdownsMap.has(scKey)) {
+                if (!vScaleBreakdownsMap.has(scKey)) {
                   const dm = new Map<number, number>();
                   for (let r = minR; r <= maxR; r++) dm.set(r, 0);
-                  scaleBreakdownsMap.set(scKey, { minRating: minR, maxRating: maxR, count: 0, sum: 0, distMap: dm });
+                  vScaleBreakdownsMap.set(scKey, { minRating: minR, maxRating: maxR, count: 0, sum: 0, distMap: dm });
                 }
-                const bEntry = scaleBreakdownsMap.get(scKey)!;
+                const bEntry = vScaleBreakdownsMap.get(scKey)!;
                 bEntry.count++;
                 bEntry.sum += ans.numberValue!;
                 const score = Math.round(ans.numberValue!);
@@ -1179,44 +1492,242 @@ export class AnalyticsService {
               }
             }
 
-            const distribution: RatingScoreDistribution[] = [];
-            for (let r = minR; r <= maxR; r++) {
-              const cnt = distMap.get(r) || 0;
-              const pct = count > 0 ? Math.round((cnt / count) * 10000) / 100 : 0;
-              distribution.push({ rating: r, count: cnt, percentage: pct });
+            const vRatingScalesList: RatingScaleBreakdown[] = Array.from(vScaleBreakdownsMap.values()).map((s) => {
+              const avg = s.count > 0 ? Math.round((s.sum / s.count) * 100) / 100 : 0;
+              const distribution: RatingScoreDistribution[] = [];
+              for (let r = s.minRating; r <= s.maxRating; r++) {
+                const cnt = s.distMap.get(r) || 0;
+                const pct = s.count > 0 ? Math.round((cnt / s.count) * 10000) / 100 : 0;
+                distribution.push({ rating: r, count: cnt, percentage: pct });
+              }
+              return {
+                minRating: s.minRating,
+                maxRating: s.maxRating,
+                averageRating: avg,
+                count: s.count,
+                distribution,
+              };
+            });
+
+            if (vRatingScalesList.length > 0) {
+              vItem.ratingScales = vRatingScalesList;
             }
 
-            vItem.ratingMetrics = {
-              averageRating: count > 0 ? Math.round((sum / count) * 100) / 100 : 0,
-              scale: { minRating: minR, maxRating: maxR },
-              distribution,
+            if (vRatingScalesList.length === 1) {
+              const single = vRatingScalesList[0];
+              vItem.ratingMetrics = {
+                averageRating: single.averageRating,
+                scale: { minRating: single.minRating, maxRating: single.maxRating },
+                distribution: single.distribution,
+              };
+            } else if (vRatingScalesList.length === 0) {
+              const rules = histRules as any;
+              const qMin = typeof rules?.minRating === 'number' ? rules.minRating : (histType === 'NPS' ? 0 : 1);
+              const qMax = typeof rules?.maxRating === 'number' ? rules.maxRating : (histType === 'NPS' ? 10 : 5);
+              const distribution: RatingScoreDistribution[] = [];
+              for (let r = qMin; r <= qMax; r++) {
+                distribution.push({ rating: r, count: 0, percentage: 0 });
+              }
+              vItem.ratingMetrics = {
+                averageRating: 0,
+                scale: { minRating: qMin, maxRating: qMax },
+                distribution,
+              };
+            }
+          } else if (histType === 'SINGLE_CHOICE') {
+            const vOptionsMap = new Map<
+              string,
+              {
+                label: string;
+                value: string;
+                count: number;
+                historicalLabels: Set<string>;
+              }
+            >();
+
+            if (q.options && Array.isArray(q.options)) {
+              for (const opt of q.options) {
+                vOptionsMap.set(opt.value, {
+                  label: opt.label,
+                  value: opt.value,
+                  count: 0,
+                  historicalLabels: new Set(),
+                });
+              }
+            }
+
+            for (const ans of vAnswers) {
+              if (!vDistinctRespondents.has(ans.responseId)) continue;
+              const optVal = ans.selectedOptionValue || ans.textValue;
+              const currentOpt = q.options?.find((o: any) => o.value === optVal);
+              const optLabel = currentOpt?.label || ans.selectedOptionLabel || optVal;
+
+              if (optVal) {
+                if (!vOptionsMap.has(optVal)) {
+                  vOptionsMap.set(optVal, {
+                    label: optLabel || optVal,
+                    value: optVal,
+                    count: 0,
+                    historicalLabels: new Set(),
+                  });
+                }
+                const entry = vOptionsMap.get(optVal)!;
+                entry.count++;
+                if (ans.selectedOptionLabel && ans.selectedOptionLabel !== entry.label) {
+                  entry.historicalLabels.add(ans.selectedOptionLabel);
+                }
+              }
+            }
+
+            const options: ChoiceOptionAnalytics[] = Array.from(vOptionsMap.values()).map((opt) => ({
+              label: opt.label,
+              value: opt.value,
+              count: opt.count,
+              percentage:
+                vDistinctRespondents.size > 0
+                  ? Math.round((opt.count / vDistinctRespondents.size) * 10000) / 100
+                  : 0,
+              historicalLabels:
+                opt.historicalLabels.size > 0 ? Array.from(opt.historicalLabels) : undefined,
+            }));
+
+            vItem.choiceMetrics = { options };
+          } else if (histType === 'MULTIPLE_CHOICE') {
+            const vOptionsMap = new Map<
+              string,
+              {
+                label: string;
+                value: string;
+                count: number;
+                historicalLabels: Set<string>;
+              }
+            >();
+
+            if (q.options && Array.isArray(q.options)) {
+              for (const opt of q.options) {
+                vOptionsMap.set(opt.value, {
+                  label: opt.label,
+                  value: opt.value,
+                  count: 0,
+                  historicalLabels: new Set(),
+                });
+              }
+            }
+
+            for (const ans of vAnswers) {
+              if (!vDistinctRespondents.has(ans.responseId)) continue;
+
+              let selections: Array<{ label?: string; value: string }> = [];
+              if (ans.selectedOptions && Array.isArray(ans.selectedOptions)) {
+                selections = ans.selectedOptions;
+              } else if (ans.jsonValue && Array.isArray(ans.jsonValue)) {
+                selections = ans.jsonValue.map((it: any) =>
+                  typeof it === 'string' ? { label: it, value: it } : it
+                );
+              } else if (ans.textValue) {
+                selections = ans.textValue.split(',').map((s: string) => ({
+                  label: s.trim(),
+                  value: s.trim(),
+                }));
+              }
+
+              const selectedValuesInThisResponse = new Set<string>();
+
+              for (const sel of selections) {
+                if (sel && sel.value && !selectedValuesInThisResponse.has(sel.value)) {
+                  selectedValuesInThisResponse.add(sel.value);
+                  const currentOpt = q.options?.find((o: any) => o.value === sel.value);
+                  const optLabel = currentOpt?.label || sel.label || sel.value;
+
+                  if (!vOptionsMap.has(sel.value)) {
+                    vOptionsMap.set(sel.value, {
+                      label: optLabel || sel.value,
+                      value: sel.value,
+                      count: 0,
+                      historicalLabels: new Set(),
+                    });
+                  }
+                  const entry = vOptionsMap.get(sel.value)!;
+                  entry.count++;
+                  if (sel.label && sel.label !== entry.label) {
+                    entry.historicalLabels.add(sel.label);
+                  }
+                }
+              }
+            }
+
+            const options: ChoiceOptionAnalytics[] = Array.from(vOptionsMap.values()).map((opt) => ({
+              label: opt.label,
+              value: opt.value,
+              count: opt.count,
+              percentage:
+                vDistinctRespondents.size > 0
+                  ? Math.round((opt.count / vDistinctRespondents.size) * 10000) / 100
+                  : 0,
+              historicalLabels:
+                opt.historicalLabels.size > 0 ? Array.from(opt.historicalLabels) : undefined,
+            }));
+
+            vItem.choiceMetrics = { options };
+          } else if (histType === 'YES_NO') {
+            let yesCount = 0;
+            let noCount = 0;
+
+            for (const ans of vAnswers) {
+              if (!vDistinctRespondents.has(ans.responseId)) continue;
+
+              if (ans.booleanValue === true) {
+                yesCount++;
+              } else if (ans.booleanValue === false) {
+                noCount++;
+              } else if (ans.textValue) {
+                const val = ans.textValue.trim().toLowerCase();
+                if (val === 'yes' || val === 'true') {
+                  yesCount++;
+                } else if (val === 'no' || val === 'false') {
+                  noCount++;
+                }
+              }
+            }
+
+            const answeredYesNo = yesCount + noCount;
+            vItem.yesNoMetrics = {
+              yesCount,
+              noCount,
+              yesPercentage:
+                answeredYesNo > 0 ? Math.round((yesCount / answeredYesNo) * 10000) / 100 : 0,
+              noPercentage:
+                answeredYesNo > 0 ? Math.round((noCount / answeredYesNo) * 10000) / 100 : 0,
             };
           }
 
           versions.push(vItem);
         }
 
-        // Determine overall distinct answered respondents across all versions
-        const distinctAnsweredRespondents = new Set<string>();
-        for (const ans of dedupedAnswers) {
-          const ansType = ans.questionType || q.questionType;
+        // Determine distinct answered respondents for the CURRENT question type only
+        const currentTypeAnswers = dedupedAnswers.filter(
+          (ans) => (ans.questionType || q.questionType) === q.questionType
+        );
+
+        const currentDistinctRespondents = new Set<string>();
+        for (const ans of currentTypeAnswers) {
           let hasAnswer = false;
-          if (ansType === 'SHORT_TEXT' || ansType === 'LONG_TEXT') {
+          if (q.questionType === 'SHORT_TEXT' || q.questionType === 'LONG_TEXT') {
             hasAnswer = Boolean(ans.textValue && ans.textValue.trim() !== '');
-          } else if (['RATING', 'CSAT', 'NPS', 'LIKERT_SCALE'].includes(ansType)) {
+          } else if (['RATING', 'CSAT', 'NPS', 'LIKERT_SCALE'].includes(q.questionType)) {
             const sc = this.resolveAnswerRatingScale(ans);
             if (sc.verified && this.isValidRatingValue(ans.numberValue, sc.minRating, sc.maxRating)) {
               hasAnswer = true;
             }
-          } else if (ansType === 'SINGLE_CHOICE') {
+          } else if (q.questionType === 'SINGLE_CHOICE') {
             hasAnswer = Boolean(ans.selectedOptionValue || ans.textValue);
-          } else if (ansType === 'MULTIPLE_CHOICE') {
+          } else if (q.questionType === 'MULTIPLE_CHOICE') {
             const sels = ans.selectedOptions || ans.jsonValue;
             hasAnswer = Boolean(
               (Array.isArray(sels) && sels.length > 0) ||
                 (ans.textValue && ans.textValue.trim() !== '')
             );
-          } else if (ansType === 'YES_NO') {
+          } else if (q.questionType === 'YES_NO') {
             hasAnswer =
               ans.booleanValue !== null && ans.booleanValue !== undefined
                 ? true
@@ -1224,11 +1735,11 @@ export class AnalyticsService {
                   ['yes', 'no', 'true', 'false'].includes(ans.textValue.trim().toLowerCase());
           }
           if (hasAnswer) {
-            distinctAnsweredRespondents.add(ans.responseId);
+            currentDistinctRespondents.add(ans.responseId);
           }
         }
 
-        const totalAnswers = distinctAnsweredRespondents.size;
+        const totalAnswers = currentDistinctRespondents.size;
         const responseRate =
           totalResponses > 0 ? Math.round((totalAnswers / totalResponses) * 10000) / 100 : 0;
 
@@ -1250,12 +1761,8 @@ export class AnalyticsService {
           case 'LONG_TEXT': {
             let totalLength = 0;
             let validTextCount = 0;
-            for (const ans of dedupedAnswers) {
-              const ansType = ans.questionType || q.questionType;
-              if (
-                (ansType === 'SHORT_TEXT' || ansType === 'LONG_TEXT') &&
-                distinctAnsweredRespondents.has(ans.responseId)
-              ) {
+            for (const ans of currentTypeAnswers) {
+              if (currentDistinctRespondents.has(ans.responseId)) {
                 const txt = ans.textValue?.trim() || '';
                 totalLength += txt.length;
                 validTextCount++;
@@ -1277,8 +1784,36 @@ export class AnalyticsService {
             const qMin = typeof rules?.minRating === 'number' ? rules.minRating : (q.questionType === 'NPS' ? 0 : 1);
             const qMax = typeof rules?.maxRating === 'number' ? rules.maxRating : (q.questionType === 'NPS' ? 10 : 5);
 
+            const currentScaleMap = new Map<
+              string,
+              { minRating: number; maxRating: number; count: number; sum: number; distMap: Map<number, number> }
+            >();
+
+            for (const ans of currentTypeAnswers) {
+              const sc = this.resolveAnswerRatingScale(ans);
+              if (sc.verified && this.isValidRatingValue(ans.numberValue, sc.minRating, sc.maxRating)) {
+                const scKey = `${sc.minRating}-${sc.maxRating}`;
+                if (!currentScaleMap.has(scKey)) {
+                  const dm = new Map<number, number>();
+                  for (let r = sc.minRating; r <= sc.maxRating; r++) dm.set(r, 0);
+                  currentScaleMap.set(scKey, {
+                    minRating: sc.minRating,
+                    maxRating: sc.maxRating,
+                    count: 0,
+                    sum: 0,
+                    distMap: dm,
+                  });
+                }
+                const bEntry = currentScaleMap.get(scKey)!;
+                bEntry.count++;
+                bEntry.sum += ans.numberValue!;
+                const score = Math.round(ans.numberValue!);
+                bEntry.distMap.set(score, (bEntry.distMap.get(score) || 0) + 1);
+              }
+            }
+
             const ratingScalesList: RatingScaleBreakdown[] = Array.from(
-              scaleBreakdownsMap.values()
+              currentScaleMap.values()
             ).map((s) => {
               const avg = s.count > 0 ? Math.round((s.sum / s.count) * 100) / 100 : 0;
               const distribution: RatingScoreDistribution[] = [];
@@ -1343,8 +1878,8 @@ export class AnalyticsService {
               }
             }
 
-            for (const ans of dedupedAnswers) {
-              if (!distinctAnsweredRespondents.has(ans.responseId)) continue;
+            for (const ans of currentTypeAnswers) {
+              if (!currentDistinctRespondents.has(ans.responseId)) continue;
               const optVal = ans.selectedOptionValue || ans.textValue;
               const optLabel = ans.selectedOptionLabel || optVal;
 
@@ -1401,8 +1936,8 @@ export class AnalyticsService {
               }
             }
 
-            for (const ans of dedupedAnswers) {
-              if (!distinctAnsweredRespondents.has(ans.responseId)) continue;
+            for (const ans of currentTypeAnswers) {
+              if (!currentDistinctRespondents.has(ans.responseId)) continue;
 
               let selections: Array<{ label?: string; value: string }> = [];
               if (ans.selectedOptions && Array.isArray(ans.selectedOptions)) {
@@ -1459,8 +1994,8 @@ export class AnalyticsService {
             let yesCount = 0;
             let noCount = 0;
 
-            for (const ans of dedupedAnswers) {
-              if (!distinctAnsweredRespondents.has(ans.responseId)) continue;
+            for (const ans of currentTypeAnswers) {
+              if (!currentDistinctRespondents.has(ans.responseId)) continue;
 
               if (ans.booleanValue === true) {
                 yesCount++;
@@ -1537,14 +2072,38 @@ export class AnalyticsService {
       if (query.search?.trim()) {
         const term = query.search.trim();
         formWhere.OR = [
-          { title: { contains: term } },
-          { internalName: { contains: term } },
+          { title: { contains: term, mode: 'insensitive' } },
+          { internalName: { contains: term, mode: 'insensitive' } },
         ];
       }
 
-      const totalItems = await tx.feedbackForm.count({
-        where: formWhere,
-      });
+      let totalItems = 0;
+      let sqlWhereClause: Prisma.Sql | null = null;
+
+      if (!this.prisma.isInMemory) {
+        const conditions: Prisma.Sql[] = [Prisma.sql`f."companyId" = ${companyId}::uuid`];
+        if (query.status) {
+          conditions.push(Prisma.sql`f.status = ${query.status}::"FormStatus"`);
+        }
+        if (query.search?.trim()) {
+          const term = `%${query.search.trim()}%`;
+          conditions.push(
+            Prisma.sql`(f.title ILIKE ${term} OR f."internalName" ILIKE ${term})`
+          );
+        }
+        sqlWhereClause = Prisma.sql`WHERE ${Prisma.join(conditions, ' AND ')}`;
+
+        const countRes = await (tx as any).$queryRaw<any[]>`
+          SELECT COUNT(f.id)::int AS count
+          FROM "FeedbackForm" f
+          ${sqlWhereClause}
+        `;
+        totalItems = Number(countRes[0]?.count) || 0;
+      } else {
+        totalItems = await tx.feedbackForm.count({
+          where: formWhere,
+        });
+      }
 
       if (totalItems === 0) {
         return {
@@ -1573,17 +2132,7 @@ export class AnalyticsService {
 
       if (!this.prisma.isInMemory) {
         // Complete database-level pagination, aggregation & sorting under real PostgreSQL
-        const conditions: Prisma.Sql[] = [Prisma.sql`f."companyId" = ${companyId}::uuid`];
-        if (query.status) {
-          conditions.push(Prisma.sql`f.status = ${query.status}::"FormStatus"`);
-        }
-        if (query.search?.trim()) {
-          const term = `%${query.search.trim()}%`;
-          conditions.push(
-            Prisma.sql`(f.title ILIKE ${term} OR f."internalName" ILIKE ${term})`
-          );
-        }
-        const whereClause = Prisma.sql`WHERE ${Prisma.join(conditions, ' AND ')}`;
+        const whereClause = sqlWhereClause!;
 
         let sortCol: Prisma.Sql;
         switch (sortBy) {
@@ -1737,36 +2286,6 @@ export class AnalyticsService {
 
       // Calculate scale-aware rating summaries for the SELECTED PAGE ONLY!
       const pageFormIds = pageForms.map((f) => f.id);
-      const ratingAnswers = await tx.feedbackAnswer.findMany({
-        where: {
-          response: {
-            companyId,
-            formId: { in: pageFormIds },
-            submittedAt: {
-              gte: effectiveStart,
-              lte: effectiveEnd,
-            },
-          },
-          questionType: { in: ['RATING', 'CSAT', 'NPS', 'LIKERT_SCALE'] },
-        },
-        select: {
-          numberValue: true,
-          validationRulesSnapshot: true,
-          questionVersionSnapshot: true,
-          response: {
-            select: {
-              formId: true,
-            },
-          },
-          question: {
-            select: {
-              validationRules: true,
-            },
-          },
-        },
-      });
-
-      // Index rating metrics by formId on page forms
       const formRatingMap = new Map<
         string,
         Map<string, { min: number; max: number; count: number; sum: number; distMap: Map<number, number> }>
@@ -1776,37 +2295,126 @@ export class AnalyticsService {
         formRatingMap.set(pf.id, new Map());
       }
 
-      for (const ans of ratingAnswers) {
-        const fId = ans.response?.formId;
-        if (!fId || !formRatingMap.has(fId)) continue;
+      if (pageFormIds.length > 0) {
+        if (!this.prisma.isInMemory) {
+          // Database-level grouping for rating answers on page forms
+          const rawRatingAgg = await (tx as any).$queryRaw<any[]>`
+            SELECT 
+              r."formId",
+              (a."validationRulesSnapshot"->>'minRating')::int AS "minRating",
+              (a."validationRulesSnapshot"->>'maxRating')::int AS "maxRating",
+              ROUND(a."numberValue")::int AS score,
+              COUNT(*)::int AS count,
+              SUM(a."numberValue")::float AS sum
+            FROM "FeedbackAnswer" a
+            JOIN "FeedbackResponse" r ON r.id = a."responseId"
+            WHERE r."companyId" = ${companyId}::uuid
+              AND r."formId" IN (${Prisma.join(pageFormIds.map((id) => Prisma.sql`${id}::uuid`))})
+              AND r."submittedAt" >= ${effectiveStart}
+              AND r."submittedAt" <= ${effectiveEnd}
+              AND a."questionType" IN ('RATING', 'CSAT', 'NPS', 'LIKERT_SCALE')
+              AND a."validationRulesSnapshot" IS NOT NULL
+              AND a."validationRulesSnapshot" ? 'minRating'
+              AND a."validationRulesSnapshot" ? 'maxRating'
+              AND a."numberValue" IS NOT NULL
+              AND a."numberValue" >= (a."validationRulesSnapshot"->>'minRating')::numeric
+              AND a."numberValue" <= (a."validationRulesSnapshot"->>'maxRating')::numeric
+            GROUP BY 1, 2, 3, 4
+            ORDER BY 1, 2, 3, 4
+          `;
 
-        const scale = this.resolveAnswerRatingScale(ans);
-        if (!scale.verified) continue;
+          for (const row of rawRatingAgg) {
+            const fId = row.formId;
+            const minRating = Number(row.minRating);
+            const maxRating = Number(row.maxRating);
+            const score = Number(row.score);
+            const count = Number(row.count) || 0;
+            const sum = Number(row.sum) || 0;
+            const scaleKey = `${minRating}-${maxRating}`;
+            const scaleGroup = formRatingMap.get(fId);
+            if (!scaleGroup) continue;
 
-        if (!this.isValidRatingValue(ans.numberValue, scale.minRating, scale.maxRating)) {
-          continue;
-        }
+            if (!scaleGroup.has(scaleKey)) {
+              const dist = new Map<number, number>();
+              for (let r = minRating; r <= maxRating; r++) dist.set(r, 0);
+              scaleGroup.set(scaleKey, {
+                min: minRating,
+                max: maxRating,
+                count: 0,
+                sum: 0,
+                distMap: dist,
+              });
+            }
 
-        const scaleKey = `${scale.minRating}-${scale.maxRating}`;
-        const scaleGroup = formRatingMap.get(fId)!;
-
-        if (!scaleGroup.has(scaleKey)) {
-          const dist = new Map<number, number>();
-          for (let r = scale.minRating; r <= scale.maxRating; r++) dist.set(r, 0);
-          scaleGroup.set(scaleKey, {
-            min: scale.minRating,
-            max: scale.maxRating,
-            count: 0,
-            sum: 0,
-            distMap: dist,
+            const entry = scaleGroup.get(scaleKey)!;
+            entry.count += count;
+            entry.sum += sum;
+            entry.distMap.set(score, (entry.distMap.get(score) || 0) + count);
+          }
+        } else {
+          // Fallback for in-memory unit tests
+          const ratingAnswers = await tx.feedbackAnswer.findMany({
+            where: {
+              response: {
+                companyId,
+                formId: { in: pageFormIds },
+                submittedAt: {
+                  gte: effectiveStart,
+                  lte: effectiveEnd,
+                },
+              },
+              questionType: { in: ['RATING', 'CSAT', 'NPS', 'LIKERT_SCALE'] },
+            },
+            select: {
+              numberValue: true,
+              validationRulesSnapshot: true,
+              questionVersionSnapshot: true,
+              response: {
+                select: {
+                  formId: true,
+                },
+              },
+              question: {
+                select: {
+                  validationRules: true,
+                },
+              },
+            },
           });
-        }
 
-        const entry = scaleGroup.get(scaleKey)!;
-        entry.count++;
-        entry.sum += ans.numberValue!;
-        const score = Math.round(ans.numberValue!);
-        entry.distMap.set(score, (entry.distMap.get(score) || 0) + 1);
+          for (const ans of ratingAnswers) {
+            const fId = ans.response?.formId;
+            if (!fId || !formRatingMap.has(fId)) continue;
+
+            const scale = this.resolveAnswerRatingScale(ans);
+            if (!scale.verified) continue;
+
+            if (!this.isValidRatingValue(ans.numberValue, scale.minRating, scale.maxRating)) {
+              continue;
+            }
+
+            const scaleKey = `${scale.minRating}-${scale.maxRating}`;
+            const scaleGroup = formRatingMap.get(fId)!;
+
+            if (!scaleGroup.has(scaleKey)) {
+              const dist = new Map<number, number>();
+              for (let r = scale.minRating; r <= scale.maxRating; r++) dist.set(r, 0);
+              scaleGroup.set(scaleKey, {
+                min: scale.minRating,
+                max: scale.maxRating,
+                count: 0,
+                sum: 0,
+                distMap: dist,
+              });
+            }
+
+            const entry = scaleGroup.get(scaleKey)!;
+            entry.count++;
+            entry.sum += ans.numberValue!;
+            const score = Math.round(ans.numberValue!);
+            entry.distMap.set(score, (entry.distMap.get(score) || 0) + 1);
+          }
+        }
       }
 
       // Assemble final summaries

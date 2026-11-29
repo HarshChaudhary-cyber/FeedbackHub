@@ -1,6 +1,7 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
+import * as crypto from 'crypto';
 import { Injectable, OnModuleInit, OnModuleDestroy, Logger } from '@nestjs/common';
-import { PrismaClient } from '@feedbackhub/database';
+import { PrismaClient, Prisma } from '@feedbackhub/database';
 
 interface InMemoryStore {
   users: Map<string, any>;
@@ -1208,7 +1209,7 @@ export class PrismaService extends PrismaClient implements OnModuleInit, OnModul
       },
       create: async (args: { data: any; include?: any }) => {
         if (!this.isInMemory) return realFeedbackForm.create(args as any);
-        const id = args.data.id || `form_${Date.now()}_${Math.random().toString(36).slice(2, 9)}`;
+        const id = args.data.id || crypto.randomUUID();
         const form = {
           id,
           companyId: args.data.companyId,
@@ -1233,7 +1234,7 @@ export class PrismaService extends PrismaClient implements OnModuleInit, OnModul
         if (args.data.questions?.create && Array.isArray(args.data.questions.create)) {
           for (let i = 0; i < args.data.questions.create.length; i++) {
             const qData = args.data.questions.create[i];
-            const qId = qData.id || `q_${Date.now()}_${i}_${Math.random().toString(36).slice(2, 9)}`;
+            const qId = qData.id || crypto.randomUUID();
             const question = {
               id: qId,
               formId: id,
@@ -1255,7 +1256,7 @@ export class PrismaService extends PrismaClient implements OnModuleInit, OnModul
             if (qData.options?.create && Array.isArray(qData.options.create)) {
               for (let j = 0; j < qData.options.create.length; j++) {
                 const optData = qData.options.create[j];
-                const optId = optData.id || `opt_${Date.now()}_${j}_${Math.random().toString(36).slice(2, 9)}`;
+                const optId = optData.id || crypto.randomUUID();
                 this.memoryStore.options.set(optId, {
                   id: optId,
                   questionId: qId,
@@ -1375,7 +1376,7 @@ export class PrismaService extends PrismaClient implements OnModuleInit, OnModul
       },
       create: async (args: { data: any; include?: any }) => {
         if (!this.isInMemory) return realFormQuestion.create(args as any);
-        const id = args.data.id || `q_${Date.now()}_${Math.random().toString(36).slice(2, 9)}`;
+        const id = args.data.id || crypto.randomUUID();
         const q = {
           id,
           formId: args.data.formId,
@@ -1397,7 +1398,7 @@ export class PrismaService extends PrismaClient implements OnModuleInit, OnModul
         if (args.data.options?.create && Array.isArray(args.data.options.create)) {
           for (let j = 0; j < args.data.options.create.length; j++) {
             const optData = args.data.options.create[j];
-            const optId = optData.id || `opt_${Date.now()}_${j}_${Math.random().toString(36).slice(2, 9)}`;
+            const optId = optData.id || crypto.randomUUID();
             this.memoryStore.options.set(optId, {
               id: optId,
               questionId: id,
@@ -1494,7 +1495,7 @@ export class PrismaService extends PrismaClient implements OnModuleInit, OnModul
     const memoryFormQuestionOption = {
       create: async (args: { data: any }) => {
         if (!this.isInMemory) return realFormQuestionOption.create(args as any);
-        const id = args.data.id || `opt_${Date.now()}_${Math.random().toString(36).slice(2, 9)}`;
+        const id = args.data.id || crypto.randomUUID();
         const opt = {
           id,
           questionId: args.data.questionId,
@@ -1544,7 +1545,7 @@ export class PrismaService extends PrismaClient implements OnModuleInit, OnModul
     const memoryFeedbackResponse = {
       create: async (args: { data: any; include?: any }) => {
         if (!this.isInMemory) return realFeedbackResponse.create(args as any);
-        const id = args.data.id || `resp_${Date.now()}_${Math.random().toString(36).slice(2, 9)}`;
+        const id = args.data.id || crypto.randomUUID();
         const resp = {
           id,
           companyId: args.data.companyId,
@@ -1567,12 +1568,25 @@ export class PrismaService extends PrismaClient implements OnModuleInit, OnModul
         if (args.data.answers?.create && Array.isArray(args.data.answers.create)) {
           for (let i = 0; i < args.data.answers.create.length; i++) {
             const ansData = args.data.answers.create[i];
-            const aId = ansData.id || `ans_${Date.now()}_${i}_${Math.random().toString(36).slice(2, 9)}`;
+            const aId = ansData.id || crypto.randomUUID();
             const qDef = this.memoryStore.questions.get(ansData.questionId);
-            const vSnap =
+            const isRating = ['RATING', 'CSAT', 'NPS', 'LIKERT_SCALE'].includes(
+              ansData.questionType || qDef?.questionType
+            );
+            const defaultRules = isRating
+              ? qDef?.validationRules ||
+                (ansData.questionType === 'NPS' || qDef?.questionType === 'NPS'
+                  ? { minRating: 0, maxRating: 10 }
+                  : { minRating: 1, maxRating: 5 })
+              : qDef?.validationRules || null;
+            const rawVSnap =
               ansData.validationRulesSnapshot !== undefined
                 ? ansData.validationRulesSnapshot
-                : qDef?.validationRules || null;
+                : defaultRules;
+            const vSnap =
+              rawVSnap === Prisma.DbNull || rawVSnap === Prisma.JsonNull
+                ? null
+                : rawVSnap;
             const verSnap =
               ansData.questionVersionSnapshot !== undefined
                 ? ansData.questionVersionSnapshot
@@ -1619,6 +1633,7 @@ export class PrismaService extends PrismaClient implements OnModuleInit, OnModul
           if (args.where?.status && r.status !== args.where.status) match = false;
           if (args.where?.respondentEmail && r.respondentEmail?.toLowerCase() !== args.where.respondentEmail.toLowerCase()) match = false;
           if (args.where?.ipHash && r.ipHash !== args.where.ipHash) match = false;
+          if (args.where?.submissionToken && r.submissionToken !== args.where.submissionToken) match = false;
           if (args.where?.submittedAt) {
             const subTime = r.submittedAt instanceof Date ? r.submittedAt.getTime() : new Date(r.submittedAt).getTime();
             if (args.where.submittedAt.gte) {
@@ -1666,6 +1681,7 @@ export class PrismaService extends PrismaClient implements OnModuleInit, OnModul
               if (typeof args.where.status === 'string' && r.status !== args.where.status) return false;
               if (args.where.status?.in && Array.isArray(args.where.status.in) && !args.where.status.in.includes(r.status)) return false;
             }
+            if (args.where.submissionToken && r.submissionToken !== args.where.submissionToken) return false;
             if (args.where.submittedAt) {
               const subTime = r.submittedAt instanceof Date ? r.submittedAt.getTime() : new Date(r.submittedAt).getTime();
               if (args.where.submittedAt.gte) {
@@ -1803,6 +1819,7 @@ export class PrismaService extends PrismaClient implements OnModuleInit, OnModul
               if (typeof args.where.status === 'string' && r.status !== args.where.status) return false;
               if (args.where.status?.in && Array.isArray(args.where.status.in) && !args.where.status.in.includes(r.status)) return false;
             }
+            if (args.where.submissionToken && r.submissionToken !== args.where.submissionToken) return false;
             if (args.where.submittedAt) {
               const subTime = r.submittedAt instanceof Date ? r.submittedAt.getTime() : new Date(r.submittedAt).getTime();
               if (args.where.submittedAt.gte) {
@@ -1860,12 +1877,25 @@ export class PrismaService extends PrismaClient implements OnModuleInit, OnModul
     const memoryFeedbackAnswer = {
       create: async (args: { data: any }) => {
         if (!this.isInMemory) return realFeedbackAnswer.create(args as any);
-        const id = args.data.id || `ans_${Date.now()}_${Math.random().toString(36).slice(2, 9)}`;
+        const id = args.data.id || crypto.randomUUID();
         const qDef = this.memoryStore.questions.get(args.data.questionId);
-        const vSnap =
+        const isRating = ['RATING', 'CSAT', 'NPS', 'LIKERT_SCALE'].includes(
+          args.data.questionType || qDef?.questionType
+        );
+        const defaultRules = isRating
+          ? qDef?.validationRules ||
+            (args.data.questionType === 'NPS' || qDef?.questionType === 'NPS'
+              ? { minRating: 0, maxRating: 10 }
+              : { minRating: 1, maxRating: 5 })
+          : qDef?.validationRules || null;
+        const rawVSnap =
           args.data.validationRulesSnapshot !== undefined
             ? args.data.validationRulesSnapshot
-            : qDef?.validationRules || null;
+            : defaultRules;
+        const vSnap =
+          rawVSnap === Prisma.DbNull || rawVSnap === Prisma.JsonNull
+            ? null
+            : rawVSnap;
         const verSnap =
           args.data.questionVersionSnapshot !== undefined
             ? args.data.questionVersionSnapshot

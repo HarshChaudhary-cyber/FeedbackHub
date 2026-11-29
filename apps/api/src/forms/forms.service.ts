@@ -1336,6 +1336,9 @@ export class FormsService {
       let selectedOptionLabel: string | null = null;
       let selectedOptionValue: string | null = null;
       let selectedOptions: Array<{ label: string; value: string }> | null = null;
+      let effectiveValidationRules: Record<string, unknown> | null = question.validationRules
+        ? { ...question.validationRules }
+        : null;
 
       switch (qType) {
         case 'SHORT_TEXT':
@@ -1372,6 +1375,67 @@ export class FormsService {
               );
             }
             numberValue = answer.numberValue;
+            effectiveValidationRules = { ...(rules || {}), minRating, maxRating };
+          } else {
+            isAnswerEmpty = true;
+          }
+          break;
+        }
+
+        case 'CSAT': {
+          if (answer.numberValue !== undefined && answer.numberValue !== null) {
+            if (typeof answer.numberValue !== 'number' || !Number.isInteger(answer.numberValue)) {
+              throw new BadRequestException(`CSAT rating for "${question.title}" must be an integer score.`);
+            }
+            const minRating = rules.minRating !== undefined ? rules.minRating : 1;
+            const maxRating = rules.maxRating !== undefined ? rules.maxRating : 5;
+            if (answer.numberValue < minRating || answer.numberValue > maxRating) {
+              throw new BadRequestException(
+                `Rating for "${question.title}" must be between ${minRating} and ${maxRating}.`
+              );
+            }
+            numberValue = answer.numberValue;
+            effectiveValidationRules = { ...(rules || {}), minRating, maxRating };
+          } else {
+            isAnswerEmpty = true;
+          }
+          break;
+        }
+
+        case 'NPS': {
+          if (answer.numberValue !== undefined && answer.numberValue !== null) {
+            if (typeof answer.numberValue !== 'number' || !Number.isInteger(answer.numberValue)) {
+              throw new BadRequestException(`NPS rating for "${question.title}" must be an integer score.`);
+            }
+            const minRating = rules.minRating !== undefined ? rules.minRating : 0;
+            const maxRating = rules.maxRating !== undefined ? rules.maxRating : 10;
+            if (answer.numberValue < minRating || answer.numberValue > maxRating) {
+              throw new BadRequestException(
+                `NPS rating for "${question.title}" must be between ${minRating} and ${maxRating}.`
+              );
+            }
+            numberValue = answer.numberValue;
+            effectiveValidationRules = { ...(rules || {}), minRating, maxRating };
+          } else {
+            isAnswerEmpty = true;
+          }
+          break;
+        }
+
+        case 'LIKERT_SCALE': {
+          if (answer.numberValue !== undefined && answer.numberValue !== null) {
+            if (typeof answer.numberValue !== 'number' || !Number.isInteger(answer.numberValue)) {
+              throw new BadRequestException(`Likert rating for "${question.title}" must be an integer score.`);
+            }
+            const minRating = rules.minRating !== undefined ? rules.minRating : 1;
+            const maxRating = rules.maxRating !== undefined ? rules.maxRating : 5;
+            if (answer.numberValue < minRating || answer.numberValue > maxRating) {
+              throw new BadRequestException(
+                `Rating for "${question.title}" must be between ${minRating} and ${maxRating}.`
+              );
+            }
+            numberValue = answer.numberValue;
+            effectiveValidationRules = { ...(rules || {}), minRating, maxRating };
           } else {
             isAnswerEmpty = true;
           }
@@ -1483,7 +1547,7 @@ export class FormsService {
           questionTitle: question.title,
           questionType: qType,
           questionVersionSnapshot: question.version ?? 1,
-          validationRulesSnapshot: question.validationRules ? (question.validationRules as any) : null,
+          validationRulesSnapshot: effectiveValidationRules,
           selectedOptionLabel,
           selectedOptionValue,
           selectedOptions,

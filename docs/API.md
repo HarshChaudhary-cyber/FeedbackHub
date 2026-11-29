@@ -218,16 +218,22 @@ Provides scale-aware rating aggregations. Because surveys may contain questions 
 
 ### 2.4 GET /analytics/questions
 
-Provides deep, type-specific analytical metrics across all 6 question types supported by FeedbackHub.
+Provides deep, type-specific analytical metrics across all 6 question types supported by FeedbackHub (`SHORT_TEXT`, `LONG_TEXT`, `RATING`, `SINGLE_CHOICE`, `MULTIPLE_CHOICE`, `YES_NO`).
 
-#### Historical Snapshots, Question Versioning & Respondent-Based Percentages
-1. **Historical Version Integrity**: Answers are evaluated against snapshots recorded at submission time (`questionType`, `questionVersionSnapshot`, `validationRulesSnapshot`, `selectedOptionLabel`, `selectedOptionValue`, `selectedOptions`), never by reinterpreting old answers through current mutable question definitions. Incompatible evolutions (e.g. `SHORT_TEXT` changed to `RATING` or a 1-5 scale changed to 0-10) expose distinct historical `versions` entries so historical data remains uncorrupted.
-2. **Legacy / Unverified Answers**: Answers submitted before snapshot capabilities were introduced without reliable scale records are classified as unverified and are never mixed into known scale averages or distributions.
-3. **Respondent Denominator**: Percentages are calculated based on **distinct respondents who actually answered the question**, not raw answer records. Duplicate answer rows for the same response are deduplicated.
-4. **Multiple-Choice Percentages**: Calculated as `distinctRespondentsWhoSelectedOption / answeredRespondents * 100`. The sum can legitimately exceed 100%.
-5. **Historical Option Preservation**: Uses `selectedOptionLabel`, `selectedOptionValue`, and `selectedOptions` JSON snapshots. If options or question titles were renamed or removed after submission, historical labels are preserved in `historicalLabels` and historical titles in `historicalTitles`. Removed options remain present in analytics with their historical selection counts.
-6. **Effective Date Range Transparency**: Both `startDate` and `endDate` are returned as validated ISO strings reflecting the exact effective filter applied to the database, even when omitted by the caller (defaulting to the 30-day window).
-7. **Privacy Protection**: Open-ended text metrics provide `textAnswersCount` and `averageLength` without leaking raw respondent text or PII.
+#### Historical Snapshots, Question Versioning & Metric Isolation
+1. **Historical Version Integrity**: Answers are evaluated against snapshots recorded at submission time (`questionType`, `questionVersionSnapshot`, `validationRulesSnapshot`, `selectedOptionLabel`, `selectedOptionValue`, `selectedOptions`), never by reinterpreting old answers through current mutable question definitions. Incompatible evolutions (e.g. `SHORT_TEXT` changed to `RATING`, `SINGLE_CHOICE` changed to `MULTIPLE_CHOICE`, or a 1-5 scale changed to 0-10) expose distinct historical `versions` entries (`QuestionVersionAnalytics`) so historical data remains uncorrupted.
+2. **Current Question Type Metric Isolation**: Top-level metrics on `QuestionAnalyticsItem` (`ratingMetrics`, `choiceMetrics`, `yesNoMetrics`, `textMetrics`) are strictly scoped to answers whose question type matches the question's current `questionType`. For example, if a question began as `SHORT_TEXT` (version 1) and was later updated to `RATING` (version 2), responses submitted during version 1 are classified under `versions[0]` and are completely excluded from the top-level `ratingMetrics`.
+3. **Comprehensive Version Metrics**: Each entry in `QuestionVersionAnalytics` provides type-appropriate analytics:
+   - `choiceMetrics`: Choice distributions and respondent-based percentages for `SINGLE_CHOICE` and `MULTIPLE_CHOICE` versions.
+   - `yesNoMetrics`: `yesCount`, `noCount`, `yesPercentage`, and `noPercentage` for `YES_NO` versions.
+   - `textMetrics`: `textAnswersCount` and `averageLength` for text versions.
+   - `ratingMetrics` & `ratingScales`: Scale bounds, average rating, and score distributions for rating versions.
+4. **Option Renaming and Deleted Option Tracking**: Choice analytics track historical label changes via `historicalLabels`. If an option's label was edited after submission (e.g., "Deep Purple" renamed to "Purple"), the option entry displays the current label while including `["Deep Purple"]` in `historicalLabels`. If an option was deleted from the question definition, it remains present in analytics with its historical count, label, and value.
+5. **Respondent Denominator**: Percentages are calculated based on **distinct respondents who actually answered the question**, not raw answer rows. Multiple answer rows from the same response (e.g. concurrent or multi-selection answers) are deduplicated per respondent.
+6. **Multiple-Choice Percentages**: Calculated as `distinctRespondentsWhoSelectedOption / answeredRespondents * 100`. The sum across options can legitimately exceed 100%.
+7. **Legacy / Unverified Answers**: Answers submitted before snapshot capabilities were introduced without reliable scale records (where `validationRulesSnapshot` is `null`) are classified as unverified and excluded from verified scale averages.
+8. **Effective Date Range Transparency**: Both `startDate` and `endDate` are returned as validated ISO strings reflecting the exact effective filter applied to the database, even when omitted by the caller (defaulting to the 30-day window).
+9. **Privacy Protection**: Open-ended text metrics provide `textAnswersCount` and `averageLength` without leaking raw respondent text or PII.
 
 #### Query Parameters
 - `formId` *(REQUIRED, UUID)*: The unique identifier of the form. Returns `404 Not Found` if form does not belong to tenant.
@@ -336,9 +342,10 @@ Provides deep, type-specific analytical metrics across all 6 question types supp
 
 Lists company forms accompanied by response counts, latest response timestamp, and average ratings with database-level pagination and deterministic sorting.
 
-#### Database-Level Pagination & Scale Rules
+#### Database-Level Pagination, Case-Insensitive Search & Scale Rules
 - Database-level pagination (`LIMIT`, `OFFSET`) and ordering apply across **all supported sort fields**, including native columns (`createdAt`, `publishedAt`, `title`) and computed aggregation metrics (`responseCount`, `latestResponseAt`).
 - A secondary sort tie-breaker (`id: asc`) guarantees deterministic order across pages.
+- **Case-Insensitive Search & Count Consistency**: The `search` filter is evaluated using SQL `ILIKE` and Prisma `mode: 'insensitive'` across `title` and `internalName`. The total count in pagination metadata (`totalItems`) strictly matches the filtered results, ensuring consistency when searching with varying casing.
 - Detailed scale-aware rating summaries are computed **only for the forms on the active page**, avoiding unbounded response and answer memory loading.
 - Forms with questions on multiple different scales return `averageRating: null` and `ratingScale: null`, with discrete breakdowns in `ratingScales`.
 
@@ -348,7 +355,7 @@ Lists company forms accompanied by response counts, latest response timestamp, a
 - `sortBy` *(optional, enum)*: `'title'`, `'responseCount'`, `'latestResponseAt'`, `'createdAt'`, `'publishedAt'` (default: `'createdAt'`).
 - `sortOrder` *(optional, enum)*: `'asc'` or `'desc'` (default: `'desc'`).
 - `status` *(optional, enum)*: Filter by `'DRAFT'`, `'PUBLISHED'`, or `'ARCHIVED'`.
-- `search` *(optional, string)*: Search keyword matching form title or internal name.
+- `search` *(optional, string)*: Case-insensitive search keyword matching form title or internal name.
 - `startDate` *(optional, string)*: ISO-8601 start date for metric aggregation.
 - `endDate` *(optional, string)*: ISO-8601 end date for metric aggregation.
 
@@ -385,7 +392,28 @@ Lists company forms accompanied by response counts, latest response timestamp, a
 ## 3. Security & Multi-Tenancy Architecture
 
 All analytics endpoints implement strict tenant containment:
-1. **PostgreSQL RLS Transaction Scope**: Every query runs inside `withTenantContext`, setting `app.current_tenant_id` for PostgreSQL connection pooling safety.
+1. **PostgreSQL RLS Transaction Scope**: Every query runs inside `withTenantContext`, setting `app.current_tenant_id` for PostgreSQL connection pooling safety. Client-supplied query parameters are never trusted to override tenant ownership.
 2. **Zero Tenant Leakage**: Attempting to query `formId` belonging to another tenant immediately throws `404 Not Found` with identical messaging to non-existent forms, preventing tenant enumeration attacks.
 3. **Deterministic Aggregation**: All sorting and aggregation algorithms apply secondary deterministic sort criteria (e.g. `formId` tie-breakers) to ensure stable paginated results.
 4. **No Raw PII in Summaries**: Question text analytics compute aggregate counts and character lengths without returning respondent email addresses, names, or raw open-ended text.
+
+---
+
+## 4. Public Feedback Collection & Effective Default Rating Snapshots
+
+To guarantee that historical responses remain permanently interpretable and immune to future question edits:
+1. **Effective Default Rating Snapshots**: When a visitor submits public feedback for rating question types (`RATING`, `CSAT`, `NPS`, `LIKERT_SCALE`) where `validationRules` was omitted or null in the question definition, the collection engine (`FormsService.submitPublicFeedback`) automatically persists explicit scale defaults in `FeedbackAnswer.validationRulesSnapshot`:
+   - `{ minRating: 1, maxRating: 5 }` for `RATING`, `CSAT`, and `LIKERT_SCALE`
+   - `{ minRating: 0, maxRating: 10 }` for `NPS`
+2. **Custom Scale Preservation**: Questions configured with custom bounds (e.g., `{ minRating: 0, maxRating: 10 }` for a 0–10 RATING question) snapshot their exact custom bounds.
+3. **Legacy Snapshot Handling**: Answers created before snapshot persistence that have `null` validation rules are treated as unverified legacy records. They are excluded from verified scale aggregations rather than being arbitrarily coerced into default scales.
+
+---
+
+## 5. Database-Side SQL Aggregation & High-Volume Performance
+
+When running against a live PostgreSQL database, `AnalyticsService` delegates aggregations to PostgreSQL via `$queryRaw` executed directly within `withTenantContext(companyId)`:
+1. **Overview & Ratings SQL Aggregations**: Response counts, rating sums, average ratings, and discrete score distributions are grouped and aggregated in the database engine using SQL `GROUP BY` and standard aggregation functions.
+2. **Trend Series SQL Bucketing**: Daily, weekly, and monthly submission counts and scale-specific rating sums are aggregated per bucket in the database before zero-filling gaps in memory.
+3. **Forms Directory Sorting**: Paginated form listings with computed metrics (`responseCount`, `latestResponseAt`) are queried and ordered via SQL `ORDER BY ... LIMIT ... OFFSET`, ensuring bounded memory usage even for tenants with hundreds of thousands of feedback responses.
+4. **Transparent In-Memory Fallback**: When PostgreSQL is unavailable (such as in lightweight unit and component test environments), an in-memory aggregation fallback runs identical logic against the tenant store, ensuring complete test coverage without requiring live database containers.
