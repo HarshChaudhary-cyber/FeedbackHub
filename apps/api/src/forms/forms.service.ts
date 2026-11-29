@@ -1308,6 +1308,8 @@ export class FormsService {
       questionId: string;
       questionTitle: string;
       questionType: string;
+      questionVersionSnapshot: number | null;
+      validationRulesSnapshot: Record<string, unknown> | null;
       selectedOptionLabel: string | null;
       selectedOptionValue: string | null;
       selectedOptions: Array<{ label: string; value: string }> | null;
@@ -1480,6 +1482,8 @@ export class FormsService {
           questionId: answer.questionId,
           questionTitle: question.title,
           questionType: qType,
+          questionVersionSnapshot: question.version ?? 1,
+          validationRulesSnapshot: question.validationRules ? (question.validationRules as any) : null,
           selectedOptionLabel,
           selectedOptionValue,
           selectedOptions,
@@ -1561,6 +1565,8 @@ export class FormsService {
             questionId: answer.questionId,
             questionTitle: answer.questionTitle,
             questionType: answer.questionType,
+            questionVersionSnapshot: answer.questionVersionSnapshot,
+            validationRulesSnapshot: (answer.validationRulesSnapshot as any) ?? undefined,
             selectedOptionLabel: answer.selectedOptionLabel,
             selectedOptionValue: answer.selectedOptionValue,
             selectedOptions: (answer.selectedOptions as any) ?? undefined,

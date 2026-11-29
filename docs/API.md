@@ -121,9 +121,10 @@ Retrieves high-level performance metrics for the authenticated company, includin
 
 Returns continuous time-series buckets of feedback submission volume and average rating over the requested date range. Buckets are **guaranteed to be zero-filled**, ensuring graphs render continuous lines without gaps.
 
-#### Monthly Bucket Rollover Safety
+#### Monthly Bucket Rollover Safety & Scale-Specific Series
 - Monthly intervals anchor cursors to day 1 UTC of each month before incrementing, preventing month skips when date ranges begin near month ends (e.g. January 31, March 30, leap years).
-- Buckets with ratings on multiple scales return `averageRating: null` for that bucket to prevent conflating scales.
+- **Scale-Specific Time Series**: Buckets provide discrete `ratingScales` breakdowns for each scale observed across the period, allowing the frontend to plot independent series per scale without gaps.
+- **Period-Wide Legacy Rating Average**: The legacy `averageRating` on individual buckets is populated only when the entire query period has one unambiguous rating scale. If multiple scales exist across the requested period, `averageRating` is `null` across all buckets to prevent invalid combined time series.
 
 #### Query Parameters
 - `startDate` *(optional, string)*: ISO-8601 start date.
@@ -219,11 +220,14 @@ Provides scale-aware rating aggregations. Because surveys may contain questions 
 
 Provides deep, type-specific analytical metrics across all 6 question types supported by FeedbackHub.
 
-#### Historical Snapshots & Respondent-Based Percentages
-1. **Respondent Denominator**: Percentages are calculated based on **distinct respondents who actually answered the question**, not raw answer records. Duplicate answer rows for the same response are deduplicated.
-2. **Multiple-Choice Percentages**: Calculated as `distinctRespondentsWhoSelectedOption / answeredRespondents * 100`. The sum can legitimately exceed 100%.
-3. **Historical Option Preservation**: Uses `selectedOptionLabel`, `selectedOptionValue`, and `selectedOptions` JSON snapshots. If options or question titles were renamed or removed after submission, historical labels are preserved in `historicalLabels` and historical titles in `historicalTitles`. Removed options remain present in analytics with their historical selection counts.
-4. **Privacy Protection**: Open-ended text metrics provide `textAnswersCount` and `averageLength` without leaking raw respondent text or PII.
+#### Historical Snapshots, Question Versioning & Respondent-Based Percentages
+1. **Historical Version Integrity**: Answers are evaluated against snapshots recorded at submission time (`questionType`, `questionVersionSnapshot`, `validationRulesSnapshot`, `selectedOptionLabel`, `selectedOptionValue`, `selectedOptions`), never by reinterpreting old answers through current mutable question definitions. Incompatible evolutions (e.g. `SHORT_TEXT` changed to `RATING` or a 1-5 scale changed to 0-10) expose distinct historical `versions` entries so historical data remains uncorrupted.
+2. **Legacy / Unverified Answers**: Answers submitted before snapshot capabilities were introduced without reliable scale records are classified as unverified and are never mixed into known scale averages or distributions.
+3. **Respondent Denominator**: Percentages are calculated based on **distinct respondents who actually answered the question**, not raw answer records. Duplicate answer rows for the same response are deduplicated.
+4. **Multiple-Choice Percentages**: Calculated as `distinctRespondentsWhoSelectedOption / answeredRespondents * 100`. The sum can legitimately exceed 100%.
+5. **Historical Option Preservation**: Uses `selectedOptionLabel`, `selectedOptionValue`, and `selectedOptions` JSON snapshots. If options or question titles were renamed or removed after submission, historical labels are preserved in `historicalLabels` and historical titles in `historicalTitles`. Removed options remain present in analytics with their historical selection counts.
+6. **Effective Date Range Transparency**: Both `startDate` and `endDate` are returned as validated ISO strings reflecting the exact effective filter applied to the database, even when omitted by the caller (defaulting to the 30-day window).
+7. **Privacy Protection**: Open-ended text metrics provide `textAnswersCount` and `averageLength` without leaking raw respondent text or PII.
 
 #### Query Parameters
 - `formId` *(REQUIRED, UUID)*: The unique identifier of the form. Returns `404 Not Found` if form does not belong to tenant.
@@ -333,9 +337,10 @@ Provides deep, type-specific analytical metrics across all 6 question types supp
 Lists company forms accompanied by response counts, latest response timestamp, and average ratings with database-level pagination and deterministic sorting.
 
 #### Database-Level Pagination & Scale Rules
-- When sorting by native database fields (`createdAt`, `publishedAt`, `title`), pagination (`skip`, `take`, `orderBy`) is applied directly at the database level, and response metrics are computed only for the forms on the active page.
+- Database-level pagination (`LIMIT`, `OFFSET`) and ordering apply across **all supported sort fields**, including native columns (`createdAt`, `publishedAt`, `title`) and computed aggregation metrics (`responseCount`, `latestResponseAt`).
 - A secondary sort tie-breaker (`id: asc`) guarantees deterministic order across pages.
-- Forms with questions on multiple different scales return `averageRating: null` and `ratingScale: null` to prevent scale conflation.
+- Detailed scale-aware rating summaries are computed **only for the forms on the active page**, avoiding unbounded response and answer memory loading.
+- Forms with questions on multiple different scales return `averageRating: null` and `ratingScale: null`, with discrete breakdowns in `ratingScales`.
 
 #### Query Parameters
 - `page` *(optional, integer)*: 1-based page number (default: `1`).

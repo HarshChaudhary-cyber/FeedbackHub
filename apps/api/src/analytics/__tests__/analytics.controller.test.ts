@@ -56,8 +56,8 @@ describe('AnalyticsController', () => {
         formId,
         formTitle: 'CSAT Survey',
         totalResponses: 5,
-        startDate: null,
-        endDate: null,
+        startDate: '2026-01-01T00:00:00.000Z',
+        endDate: '2026-01-31T23:59:59.999Z',
         questions: [],
       } as AnalyticsQuestionsResponse),
       getFormsAnalytics: vi.fn().mockResolvedValue({

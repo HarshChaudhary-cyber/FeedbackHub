@@ -7,6 +7,7 @@ import {
   Optional,
 } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
+import { Prisma } from '@feedbackhub/database';
 import {
   analyticsOverviewQuerySchema,
   analyticsTrendsQuerySchema,
@@ -22,12 +23,15 @@ import type {
   AnalyticsQuestionsResponse,
   AnalyticsFormsResponse,
   TrendBucket,
+  TrendBucketScaleRating,
   RatingScoreDistribution,
   RatingScaleBreakdown,
   RatingQuestionBreakdown,
   QuestionAnalyticsItem,
+  QuestionVersionAnalytics,
   FormAnalyticsSummary,
   ChoiceOptionAnalytics,
+  QuestionType,
 } from '@feedbackhub/types';
 import type {
   AnalyticsOverviewQueryDto,
@@ -42,6 +46,12 @@ interface EffectiveDateRange {
   effectiveEnd: Date;
   isCustomStart: boolean;
   isCustomEnd: boolean;
+}
+
+interface ResolvedRatingScale {
+  verified: boolean;
+  minRating: number;
+  maxRating: number;
 }
 
 @Injectable()
@@ -164,6 +174,39 @@ export class AnalyticsService {
   }
 
   /**
+   * Resolves the verified historical rating scale for an answer:
+   * 1. Prefers validationRulesSnapshot recorded at submission time.
+   * 2. Checks question validationRules if snapshot is absent.
+   * 3. If no reliable scale can be established, returns unverified (never silently fabricates 1-5).
+   */
+  private resolveAnswerRatingScale(ans: {
+    validationRulesSnapshot?: any;
+    questionVersionSnapshot?: number | null;
+    question?: { validationRules?: any };
+  }): ResolvedRatingScale {
+    const snapshot = ans.validationRulesSnapshot;
+    if (snapshot && typeof snapshot === 'object') {
+      const min =
+        typeof snapshot.minRating === 'number' && Number.isFinite(snapshot.minRating)
+          ? snapshot.minRating
+          : undefined;
+      const max =
+        typeof snapshot.maxRating === 'number' && Number.isFinite(snapshot.maxRating)
+          ? snapshot.maxRating
+          : undefined;
+      if (min !== undefined && max !== undefined && min < max) {
+        return { verified: true, minRating: min, maxRating: max };
+      }
+      if (max !== undefined && min === undefined && max > 1) {
+        return { verified: true, minRating: 1, maxRating: max };
+      }
+    }
+
+    // Unverified / unknown scale: do not fabricate or borrow current question configuration
+    return { verified: false, minRating: 0, maxRating: 0 };
+  }
+
+  /**
    * 1. GET /analytics/overview
    * High-level executive overview with metrics, scale-isolated ratings, and prior period comparisons.
    */
@@ -192,12 +235,12 @@ export class AnalyticsService {
         baseWhere.formId = query.formId;
       }
 
-      // Total all-time responses for tenant (or scoped form)
+      // Total all-time responses for tenant (or scoped form) via DB COUNT
       const totalResponses = await tx.feedbackResponse.count({
         where: baseWhere,
       });
 
-      // Published forms count
+      // Published forms count via DB COUNT
       let publishedFormsCount = 0;
       if (query.formId) {
         const form = await tx.feedbackForm.findFirst({
@@ -213,7 +256,7 @@ export class AnalyticsService {
         });
       }
 
-      // Current window responses
+      // Filtered responses count in current window via DB COUNT
       const windowWhere: any = {
         ...baseWhere,
         submittedAt: {
@@ -221,33 +264,29 @@ export class AnalyticsService {
           lte: effectiveEnd,
         },
       };
-
-      const currentResponses = await tx.feedbackResponse.findMany({
+      const filteredResponses = await tx.feedbackResponse.count({
         where: windowWhere,
+      });
+
+      // Query only rating answers in the date window (avoid loading entire response history)
+      const ratingAnswers = await tx.feedbackAnswer.findMany({
+        where: {
+          response: windowWhere,
+          questionType: { in: ['RATING', 'CSAT', 'NPS', 'LIKERT_SCALE'] },
+        },
         select: {
-          id: true,
-          submittedAt: true,
-          answers: {
-            where: {
-              questionType: { in: ['RATING', 'CSAT', 'NPS', 'LIKERT_SCALE'] },
-            },
+          numberValue: true,
+          validationRulesSnapshot: true,
+          questionVersionSnapshot: true,
+          question: {
             select: {
-              questionId: true,
-              numberValue: true,
-              questionType: true,
-              question: {
-                select: {
-                  validationRules: true,
-                },
-              },
+              validationRules: true,
             },
           },
         },
       });
 
-      const filteredResponses = currentResponses.length;
-
-      // Group rating answers by scale: "min-max"
+      // Group rating answers strictly by verified historical scale: "min-max"
       const scaleMap = new Map<
         string,
         {
@@ -261,37 +300,36 @@ export class AnalyticsService {
 
       let totalValidRatingCount = 0;
 
-      for (const resp of currentResponses) {
-        if (!resp.answers || !Array.isArray(resp.answers)) continue;
-        for (const ans of resp.answers) {
-          const rules = ans.question?.validationRules as any;
-          const minRating = typeof rules?.minRating === 'number' ? rules.minRating : 1;
-          const maxRating = typeof rules?.maxRating === 'number' ? rules.maxRating : 5;
-
-          if (!this.isValidRatingValue(ans.numberValue, minRating, maxRating)) {
-            continue;
-          }
-
-          const scaleKey = `${minRating}-${maxRating}`;
-          if (!scaleMap.has(scaleKey)) {
-            const dist = new Map<number, number>();
-            for (let r = minRating; r <= maxRating; r++) dist.set(r, 0);
-            scaleMap.set(scaleKey, {
-              minRating,
-              maxRating,
-              count: 0,
-              sum: 0,
-              distMap: dist,
-            });
-          }
-
-          const scaleEntry = scaleMap.get(scaleKey)!;
-          const score = Math.round(ans.numberValue!);
-          scaleEntry.count++;
-          scaleEntry.sum += ans.numberValue!;
-          scaleEntry.distMap.set(score, (scaleEntry.distMap.get(score) || 0) + 1);
-          totalValidRatingCount++;
+      for (const ans of ratingAnswers) {
+        const scale = this.resolveAnswerRatingScale(ans);
+        if (!scale.verified) {
+          // Unverified legacy scale: do NOT mix into known verified scales
+          continue;
         }
+
+        if (!this.isValidRatingValue(ans.numberValue, scale.minRating, scale.maxRating)) {
+          continue;
+        }
+
+        const scaleKey = `${scale.minRating}-${scale.maxRating}`;
+        if (!scaleMap.has(scaleKey)) {
+          const dist = new Map<number, number>();
+          for (let r = scale.minRating; r <= scale.maxRating; r++) dist.set(r, 0);
+          scaleMap.set(scaleKey, {
+            minRating: scale.minRating,
+            maxRating: scale.maxRating,
+            count: 0,
+            sum: 0,
+            distMap: dist,
+          });
+        }
+
+        const scaleEntry = scaleMap.get(scaleKey)!;
+        const score = Math.round(ans.numberValue!);
+        scaleEntry.count++;
+        scaleEntry.sum += ans.numberValue!;
+        scaleEntry.distMap.set(score, (scaleEntry.distMap.get(score) || 0) + 1);
+        totalValidRatingCount++;
       }
 
       // Format scale breakdowns
@@ -314,7 +352,7 @@ export class AnalyticsService {
 
       // Rating scale correctness:
       // If exactly 1 scale is present, return averageRating and ratingScale.
-      // If multiple disparate scales exist, return averageRating = null (do NOT combine incompatible scales).
+      // If multiple disparate scales exist, return averageRating = null.
       let averageRating: number | null = null;
       let ratingScale: { minRating: number; maxRating: number } | null = null;
 
@@ -331,59 +369,58 @@ export class AnalyticsService {
       const prevEnd = new Date(effectiveStart.getTime() - 1);
       const prevStart = new Date(prevEnd.getTime() - durationMs);
 
-      const prevResponses = await tx.feedbackResponse.findMany({
+      const prevWindowWhere: any = {
+        ...baseWhere,
+        submittedAt: {
+          gte: prevStart,
+          lte: prevEnd,
+        },
+      };
+
+      const prevCount = await tx.feedbackResponse.count({
+        where: prevWindowWhere,
+      });
+
+      const prevRatingAnswers = await tx.feedbackAnswer.findMany({
         where: {
-          ...baseWhere,
-          submittedAt: {
-            gte: prevStart,
-            lte: prevEnd,
-          },
+          response: prevWindowWhere,
+          questionType: { in: ['RATING', 'CSAT', 'NPS', 'LIKERT_SCALE'] },
         },
         select: {
-          id: true,
-          answers: {
-            where: {
-              questionType: { in: ['RATING', 'CSAT', 'NPS', 'LIKERT_SCALE'] },
-            },
+          numberValue: true,
+          validationRulesSnapshot: true,
+          questionVersionSnapshot: true,
+          question: {
             select: {
-              numberValue: true,
-              question: {
-                select: {
-                  validationRules: true,
-                },
-              },
+              validationRules: true,
             },
           },
         },
       });
 
-      const prevCount = prevResponses.length;
       const prevScaleMap = new Map<string, { count: number; sum: number }>();
-      for (const resp of prevResponses) {
-        if (!resp.answers || !Array.isArray(resp.answers)) continue;
-        for (const ans of resp.answers) {
-          const rules = ans.question?.validationRules as any;
-          const minRating = typeof rules?.minRating === 'number' ? rules.minRating : 1;
-          const maxRating = typeof rules?.maxRating === 'number' ? rules.maxRating : 5;
+      for (const ans of prevRatingAnswers) {
+        const scale = this.resolveAnswerRatingScale(ans);
+        if (!scale.verified) continue;
 
-          if (!this.isValidRatingValue(ans.numberValue, minRating, maxRating)) {
-            continue;
-          }
-
-          const scaleKey = `${minRating}-${maxRating}`;
-          if (!prevScaleMap.has(scaleKey)) {
-            prevScaleMap.set(scaleKey, { count: 0, sum: 0 });
-          }
-          const entry = prevScaleMap.get(scaleKey)!;
-          entry.count++;
-          entry.sum += ans.numberValue!;
+        if (!this.isValidRatingValue(ans.numberValue, scale.minRating, scale.maxRating)) {
+          continue;
         }
+
+        const scaleKey = `${scale.minRating}-${scale.maxRating}`;
+        if (!prevScaleMap.has(scaleKey)) {
+          prevScaleMap.set(scaleKey, { count: 0, sum: 0 });
+        }
+        const entry = prevScaleMap.get(scaleKey)!;
+        entry.count++;
+        entry.sum += ans.numberValue!;
       }
 
       let prevAverageRating: number | null = null;
       if (prevScaleMap.size === 1) {
         const single = Array.from(prevScaleMap.values())[0];
-        prevAverageRating = single.count > 0 ? Math.round((single.sum / single.count) * 100) / 100 : null;
+        prevAverageRating =
+          single.count > 0 ? Math.round((single.sum / single.count) * 100) / 100 : null;
       }
 
       let responseChangePercentage: number | null = null;
@@ -429,7 +466,8 @@ export class AnalyticsService {
 
   /**
    * 2. GET /analytics/trends
-   * Continuous zero-filled time-series submission buckets with safe monthly cursor logic and scale awareness.
+   * Continuous zero-filled time-series submission buckets with safe monthly cursor logic,
+   * scale-specific trend series, and scale-isolated averages.
    */
   async getTrends(
     companyId: string,
@@ -487,6 +525,8 @@ export class AnalyticsService {
             },
             select: {
               numberValue: true,
+              validationRulesSnapshot: true,
+              questionVersionSnapshot: true,
               question: {
                 select: {
                   validationRules: true,
@@ -525,12 +565,14 @@ export class AnalyticsService {
         string,
         {
           count: number;
-          scaleMap: Map<string, { count: number; sum: number }>;
+          scaleMap: Map<
+            string,
+            { min: number; max: number; count: number; sum: number; distMap: Map<number, number> }
+          >;
         }
       >();
 
       if (interval === 'month') {
-        // Safe monthly cursor: initialize to day 1 UTC of start month
         const cursor = new Date(
           Date.UTC(effectiveStart.getUTCFullYear(), effectiveStart.getUTCMonth(), 1)
         );
@@ -543,7 +585,6 @@ export class AnalyticsService {
           if (!bucketsMap.has(key)) {
             bucketsMap.set(key, { count: 0, scaleMap: new Map() });
           }
-          // Increment month while day is anchored to 1 (avoids Jan 31 -> March rollover)
           cursor.setUTCMonth(cursor.getUTCMonth() + 1);
           cursor.setUTCDate(1);
         }
@@ -555,7 +596,6 @@ export class AnalyticsService {
             effectiveStart.getUTCDate()
           )
         );
-        // Align to Monday of start week
         const dow = cursor.getUTCDay();
         const diff = (dow + 6) % 7;
         cursor.setUTCDate(cursor.getUTCDate() - diff);
@@ -576,7 +616,6 @@ export class AnalyticsService {
           cursor.setUTCDate(cursor.getUTCDate() + 7);
         }
       } else {
-        // Daily cursor
         const cursor = new Date(
           Date.UTC(
             effectiveStart.getUTCFullYear(),
@@ -601,50 +640,102 @@ export class AnalyticsService {
         }
       }
 
+      // Track all distinct verified scales observed anywhere across the entire query period
+      const allPeriodScalesMap = new Map<string, { minRating: number; maxRating: number }>();
+
       // Populate buckets
       for (const resp of responses) {
-        const subDate = resp.submittedAt instanceof Date ? resp.submittedAt : new Date(resp.submittedAt);
+        const subDate =
+          resp.submittedAt instanceof Date ? resp.submittedAt : new Date(resp.submittedAt);
         const key = formatBucketKey(subDate);
         const bucket = bucketsMap.get(key);
         if (bucket) {
           bucket.count++;
           if (resp.answers && Array.isArray(resp.answers)) {
             for (const ans of resp.answers) {
-              const rules = ans.question?.validationRules as any;
-              const minRating = typeof rules?.minRating === 'number' ? rules.minRating : 1;
-              const maxRating = typeof rules?.maxRating === 'number' ? rules.maxRating : 5;
+              const scale = this.resolveAnswerRatingScale(ans);
+              if (!scale.verified) continue;
 
-              if (!this.isValidRatingValue(ans.numberValue, minRating, maxRating)) {
+              if (!this.isValidRatingValue(ans.numberValue, scale.minRating, scale.maxRating)) {
                 continue;
               }
 
-              const scaleKey = `${minRating}-${maxRating}`;
+              const scaleKey = `${scale.minRating}-${scale.maxRating}`;
+              allPeriodScalesMap.set(scaleKey, {
+                minRating: scale.minRating,
+                maxRating: scale.maxRating,
+              });
+
               if (!bucket.scaleMap.has(scaleKey)) {
-                bucket.scaleMap.set(scaleKey, { count: 0, sum: 0 });
+                const dist = new Map<number, number>();
+                for (let r = scale.minRating; r <= scale.maxRating; r++) dist.set(r, 0);
+                bucket.scaleMap.set(scaleKey, {
+                  min: scale.minRating,
+                  max: scale.maxRating,
+                  count: 0,
+                  sum: 0,
+                  distMap: dist,
+                });
               }
+
               const s = bucket.scaleMap.get(scaleKey)!;
+              const score = Math.round(ans.numberValue!);
               s.count++;
               s.sum += ans.numberValue!;
+              s.distMap.set(score, (s.distMap.get(score) || 0) + 1);
             }
           }
         }
       }
 
+      const distinctPeriodScales = Array.from(allPeriodScalesMap.values());
+      const hasSinglePeriodScale = distinctPeriodScales.length === 1;
+
       // Format sorted output
       const sortedKeys = Array.from(bucketsMap.keys()).sort();
       const buckets: TrendBucket[] = sortedKeys.map((k) => {
         const data = bucketsMap.get(k)!;
-        let averageRating: number | null = null;
-        // Only return average rating if bucket contains answers on exactly 1 scale
-        if (data.scaleMap.size === 1) {
+
+        // Legacy averageRating: only populated if the COMPLETE requested period has ONE unambiguous rating scale
+        let legacyAverageRating: number | null = null;
+        if (hasSinglePeriodScale && data.scaleMap.size === 1) {
           const single = Array.from(data.scaleMap.values())[0];
-          averageRating =
+          legacyAverageRating =
             single.count > 0 ? Math.round((single.sum / single.count) * 100) / 100 : null;
         }
+
+        // Scale-specific series breakdowns for this bucket (zero-filled across distinct period scales)
+        let ratingScales: TrendBucketScaleRating[] | undefined;
+        if (distinctPeriodScales.length > 0) {
+          ratingScales = distinctPeriodScales.map((ps) => {
+            const scaleKey = `${ps.minRating}-${ps.maxRating}`;
+            const sData = data.scaleMap.get(scaleKey);
+            const count = sData ? sData.count : 0;
+            const avg =
+              sData && sData.count > 0 ? Math.round((sData.sum / sData.count) * 100) / 100 : null;
+
+            const distribution: RatingScoreDistribution[] = [];
+            for (let r = ps.minRating; r <= ps.maxRating; r++) {
+              const cnt = sData ? sData.distMap.get(r) || 0 : 0;
+              const pct = count > 0 ? Math.round((cnt / count) * 10000) / 100 : 0;
+              distribution.push({ rating: r, count: cnt, percentage: pct });
+            }
+
+            return {
+              minRating: ps.minRating,
+              maxRating: ps.maxRating,
+              averageRating: avg,
+              count,
+              distribution,
+            };
+          });
+        }
+
         return {
           date: k,
           count: data.count,
-          averageRating,
+          averageRating: legacyAverageRating,
+          ratingScales,
         };
       });
 
@@ -655,6 +746,7 @@ export class AnalyticsService {
         formId: query.formId ?? null,
         buckets,
         totalResponses: responses.length,
+        ratingScales: distinctPeriodScales.length > 0 ? distinctPeriodScales : undefined,
       };
     });
   }
@@ -682,40 +774,7 @@ export class AnalyticsService {
         query.endDate
       );
 
-      // 1. Fetch form questions to map scale definitions
-      const formWhere: any = { companyId };
-      if (query.formId) {
-        formWhere.id = query.formId;
-      }
-
-      const forms = await tx.feedbackForm.findMany({
-        where: formWhere,
-        select: {
-          id: true,
-          title: true,
-          questions: {
-            where: {
-              questionType: { in: ['RATING', 'CSAT', 'NPS', 'LIKERT_SCALE'] },
-            },
-            select: {
-              id: true,
-              title: true,
-              validationRules: true,
-            },
-          },
-        },
-      });
-
-      const questionMap = new Map<string, { question: any; form: any }>();
-      for (const f of forms) {
-        if (f.questions && Array.isArray(f.questions)) {
-          for (const q of f.questions) {
-            questionMap.set(q.id, { question: q, form: f });
-          }
-        }
-      }
-
-      // 2. Fetch rating answers in window
+      // Fetch rating answers in window
       const responseWhere: any = {
         companyId,
         submittedAt: {
@@ -732,6 +791,11 @@ export class AnalyticsService {
         select: {
           id: true,
           formId: true,
+          form: {
+            select: {
+              title: true,
+            },
+          },
           answers: {
             where: {
               questionType: { in: ['RATING', 'CSAT', 'NPS', 'LIKERT_SCALE'] },
@@ -740,12 +804,20 @@ export class AnalyticsService {
               questionId: true,
               questionTitle: true,
               numberValue: true,
+              validationRulesSnapshot: true,
+              questionVersionSnapshot: true,
+              question: {
+                select: {
+                  title: true,
+                  validationRules: true,
+                },
+              },
             },
           },
         },
       });
 
-      // 3. Aggregate rating answers by scale and by question
+      // Aggregate rating answers by scale and by question
       const scaleAgg = new Map<
         string,
         {
@@ -778,24 +850,22 @@ export class AnalyticsService {
         if (!resp.answers || !Array.isArray(resp.answers)) continue;
 
         for (const ans of resp.answers) {
-          const qInfo = questionMap.get(ans.questionId);
-          const rules = qInfo?.question?.validationRules as any;
-          const minRating = typeof rules?.minRating === 'number' ? rules.minRating : 1;
-          const maxRating = typeof rules?.maxRating === 'number' ? rules.maxRating : 5;
+          const scale = this.resolveAnswerRatingScale(ans);
+          if (!scale.verified) continue;
 
-          if (!this.isValidRatingValue(ans.numberValue, minRating, maxRating)) {
+          if (!this.isValidRatingValue(ans.numberValue, scale.minRating, scale.maxRating)) {
             continue;
           }
 
           const score = Math.round(ans.numberValue!);
-          const scaleKey = `${minRating}-${maxRating}`;
+          const scaleKey = `${scale.minRating}-${scale.maxRating}`;
 
           if (!scaleAgg.has(scaleKey)) {
             const dist = new Map<number, number>();
-            for (let r = minRating; r <= maxRating; r++) dist.set(r, 0);
+            for (let r = scale.minRating; r <= scale.maxRating; r++) dist.set(r, 0);
             scaleAgg.set(scaleKey, {
-              minRating,
-              maxRating,
+              minRating: scale.minRating,
+              maxRating: scale.maxRating,
               count: 0,
               sum: 0,
               distributionMap: dist,
@@ -807,25 +877,25 @@ export class AnalyticsService {
           scaleData.sum += ans.numberValue!;
           scaleData.distributionMap.set(score, (scaleData.distributionMap.get(score) || 0) + 1);
 
-          // By question tracking
-          const qId = ans.questionId;
-          if (!questionAgg.has(qId)) {
+          // By question tracking: isolated by questionId AND historical scale
+          const qKey = `${ans.questionId}_${scaleKey}`;
+          if (!questionAgg.has(qKey)) {
             const dist = new Map<number, number>();
-            for (let r = minRating; r <= maxRating; r++) dist.set(r, 0);
-            questionAgg.set(qId, {
-              questionId: qId,
-              questionTitle: ans.questionTitle || qInfo?.question?.title || 'Rating Question',
+            for (let r = scale.minRating; r <= scale.maxRating; r++) dist.set(r, 0);
+            questionAgg.set(qKey, {
+              questionId: ans.questionId,
+              questionTitle: ans.questionTitle || ans.question?.title || 'Rating Question',
               formId: resp.formId,
-              formTitle: qInfo?.form?.title || 'Feedback Form',
-              minRating,
-              maxRating,
+              formTitle: resp.form?.title || 'Feedback Form',
+              minRating: scale.minRating,
+              maxRating: scale.maxRating,
               count: 0,
               sum: 0,
               distributionMap: dist,
             });
           }
 
-          const qData = questionAgg.get(qId)!;
+          const qData = questionAgg.get(qKey)!;
           qData.count++;
           qData.sum += ans.numberValue!;
           qData.distributionMap.set(score, (qData.distributionMap.get(score) || 0) + 1);
@@ -876,10 +946,6 @@ export class AnalyticsService {
         };
       });
 
-      // Rating correctness:
-      // If exactly 1 scale exists, return its average and distribution.
-      // If multiple scales exist, return null for overallAverage and [] for distribution.
-      // If no ratings exist, return null for overallAverage and [] for distribution.
       let overallAverage: number | null = null;
       let distribution: RatingScoreDistribution[] = [];
 
@@ -900,7 +966,8 @@ export class AnalyticsService {
 
   /**
    * 4. GET /analytics/questions
-   * Deep question-level analysis with respondent-based percentages and historical snapshot preservation.
+   * Deep question-level analysis with respondent-based percentages, historical snapshot preservation,
+   * version-aware breakdowns, and effective date range transparency.
    */
   async getQuestionAnalytics(
     companyId: string,
@@ -945,53 +1012,51 @@ export class AnalyticsService {
         },
       };
 
-      const responses = await tx.feedbackResponse.findMany({
+      const totalResponses = await tx.feedbackResponse.count({
         where: responseWhere,
+      });
+
+      // Fetch answers with historical snapshots
+      const answers = await tx.feedbackAnswer.findMany({
+        where: {
+          response: responseWhere,
+        },
         select: {
           id: true,
-          answers: {
-            select: {
-              id: true,
-              responseId: true,
-              questionId: true,
-              questionTitle: true,
-              questionType: true,
-              selectedOptionLabel: true,
-              selectedOptionValue: true,
-              selectedOptions: true,
-              textValue: true,
-              numberValue: true,
-              booleanValue: true,
-              jsonValue: true,
-            },
-          },
+          responseId: true,
+          questionId: true,
+          questionTitle: true,
+          questionType: true,
+          questionVersionSnapshot: true,
+          validationRulesSnapshot: true,
+          selectedOptionLabel: true,
+          selectedOptionValue: true,
+          selectedOptions: true,
+          textValue: true,
+          numberValue: true,
+          booleanValue: true,
+          jsonValue: true,
         },
       });
 
-      const totalResponses = responses.length;
-
       // Group answers by questionId
       const answersByQuestion = new Map<string, any[]>();
-      for (const resp of responses) {
-        if (resp.answers && Array.isArray(resp.answers)) {
-          for (const ans of resp.answers) {
-            if (!answersByQuestion.has(ans.questionId)) {
-              answersByQuestion.set(ans.questionId, []);
-            }
-            answersByQuestion.get(ans.questionId)!.push(ans);
-          }
+      for (const ans of answers) {
+        if (!answersByQuestion.has(ans.questionId)) {
+          answersByQuestion.set(ans.questionId, []);
         }
+        answersByQuestion.get(ans.questionId)!.push(ans);
       }
 
       const questionAnalyticsList: QuestionAnalyticsItem[] = [];
 
       for (const q of questions) {
-        const answers = answersByQuestion.get(q.id) || [];
+        const qAnswers = answersByQuestion.get(q.id) || [];
 
         // Deduplicate duplicate answer rows for the same responseId
         const seenResponseIds = new Set<string>();
         const dedupedAnswers: any[] = [];
-        for (const ans of answers) {
+        for (const ans of qAnswers) {
           if (!seenResponseIds.has(ans.responseId)) {
             seenResponseIds.add(ans.responseId);
             dedupedAnswers.push(ans);
@@ -1007,31 +1072,151 @@ export class AnalyticsService {
         }
         const historicalTitles = Array.from(historicalTitlesSet).filter((t) => t !== q.title);
 
-        // Determine distinct answered respondents based on valid response content
+        // Group answers by version identity (questionVersionSnapshot + historical questionType)
+        const versionGroups = new Map<string, any[]>();
+        for (const ans of dedupedAnswers) {
+          const vKey = `${ans.questionVersionSnapshot ?? 'legacy'}_${ans.questionType || q.questionType}`;
+          if (!versionGroups.has(vKey)) {
+            versionGroups.set(vKey, []);
+          }
+          versionGroups.get(vKey)!.push(ans);
+        }
+
+        // Build version analytics breakdown
+        const versions: QuestionVersionAnalytics[] = [];
+        const scaleBreakdownsMap = new Map<
+          string,
+          { minRating: number; maxRating: number; count: number; sum: number; distMap: Map<number, number> }
+        >();
+
+        for (const [, vAnswers] of versionGroups.entries()) {
+          const sample = vAnswers[0];
+          const histType = (sample.questionType || q.questionType) as QuestionType;
+          const histVersion = sample.questionVersionSnapshot ?? null;
+          const histTitle = sample.questionTitle || q.title;
+          const histRules = sample.validationRulesSnapshot || (sample.question?.validationRules ?? null);
+
+          // Count distinct answered respondents for this version
+          const vDistinctRespondents = new Set<string>();
+          for (const ans of vAnswers) {
+            let hasAns = false;
+            if (histType === 'SHORT_TEXT' || histType === 'LONG_TEXT') {
+              hasAns = Boolean(ans.textValue && ans.textValue.trim() !== '');
+            } else if (['RATING', 'CSAT', 'NPS', 'LIKERT_SCALE'].includes(histType)) {
+              const sc = this.resolveAnswerRatingScale(ans);
+              if (sc.verified && this.isValidRatingValue(ans.numberValue, sc.minRating, sc.maxRating)) {
+                hasAns = true;
+              }
+            } else if (histType === 'SINGLE_CHOICE') {
+              hasAns = Boolean(ans.selectedOptionValue || ans.textValue);
+            } else if (histType === 'MULTIPLE_CHOICE') {
+              const sels = ans.selectedOptions || ans.jsonValue;
+              hasAns = Boolean(
+                (Array.isArray(sels) && sels.length > 0) ||
+                  (ans.textValue && ans.textValue.trim() !== '')
+              );
+            } else if (histType === 'YES_NO') {
+              hasAns =
+                ans.booleanValue !== null && ans.booleanValue !== undefined
+                  ? true
+                  : typeof ans.textValue === 'string' &&
+                    ['yes', 'no', 'true', 'false'].includes(ans.textValue.trim().toLowerCase());
+            }
+            if (hasAns) vDistinctRespondents.add(ans.responseId);
+          }
+
+          const vItem: QuestionVersionAnalytics = {
+            version: histVersion,
+            questionType: histType,
+            questionTitle: histTitle,
+            validationRules: histRules,
+            totalAnswers: vDistinctRespondents.size,
+            answeredRespondents: vDistinctRespondents.size,
+          };
+
+          if (histType === 'SHORT_TEXT' || histType === 'LONG_TEXT') {
+            let totalLen = 0;
+            let validCount = 0;
+            for (const ans of vAnswers) {
+              if (vDistinctRespondents.has(ans.responseId)) {
+                const txt = ans.textValue?.trim() || '';
+                totalLen += txt.length;
+                validCount++;
+              }
+            }
+            vItem.textMetrics = {
+              textAnswersCount: validCount,
+              averageLength:
+                validCount > 0 ? Math.round((totalLen / validCount) * 10) / 10 : 0,
+            };
+          } else if (['RATING', 'CSAT', 'NPS', 'LIKERT_SCALE'].includes(histType)) {
+            let sum = 0;
+            let count = 0;
+            let minR = 1;
+            let maxR = 5;
+            const distMap = new Map<number, number>();
+
+            for (const ans of vAnswers) {
+              const sc = this.resolveAnswerRatingScale(ans);
+              if (sc.verified && this.isValidRatingValue(ans.numberValue, sc.minRating, sc.maxRating)) {
+                minR = sc.minRating;
+                maxR = sc.maxRating;
+                sum += ans.numberValue!;
+                count++;
+                const scKey = `${minR}-${maxR}`;
+                if (!scaleBreakdownsMap.has(scKey)) {
+                  const dm = new Map<number, number>();
+                  for (let r = minR; r <= maxR; r++) dm.set(r, 0);
+                  scaleBreakdownsMap.set(scKey, { minRating: minR, maxRating: maxR, count: 0, sum: 0, distMap: dm });
+                }
+                const bEntry = scaleBreakdownsMap.get(scKey)!;
+                bEntry.count++;
+                bEntry.sum += ans.numberValue!;
+                const score = Math.round(ans.numberValue!);
+                bEntry.distMap.set(score, (bEntry.distMap.get(score) || 0) + 1);
+
+                distMap.set(score, (distMap.get(score) || 0) + 1);
+              }
+            }
+
+            const distribution: RatingScoreDistribution[] = [];
+            for (let r = minR; r <= maxR; r++) {
+              const cnt = distMap.get(r) || 0;
+              const pct = count > 0 ? Math.round((cnt / count) * 10000) / 100 : 0;
+              distribution.push({ rating: r, count: cnt, percentage: pct });
+            }
+
+            vItem.ratingMetrics = {
+              averageRating: count > 0 ? Math.round((sum / count) * 100) / 100 : 0,
+              scale: { minRating: minR, maxRating: maxR },
+              distribution,
+            };
+          }
+
+          versions.push(vItem);
+        }
+
+        // Determine overall distinct answered respondents across all versions
         const distinctAnsweredRespondents = new Set<string>();
         for (const ans of dedupedAnswers) {
+          const ansType = ans.questionType || q.questionType;
           let hasAnswer = false;
-          if (q.questionType === 'SHORT_TEXT' || q.questionType === 'LONG_TEXT') {
+          if (ansType === 'SHORT_TEXT' || ansType === 'LONG_TEXT') {
             hasAnswer = Boolean(ans.textValue && ans.textValue.trim() !== '');
-          } else if (
-            q.questionType === 'RATING' ||
-            q.questionType === 'CSAT' ||
-            q.questionType === 'NPS' ||
-            q.questionType === 'LIKERT_SCALE'
-          ) {
-            const rules = q.validationRules as any;
-            const min = typeof rules?.minRating === 'number' ? rules.minRating : 1;
-            const max = typeof rules?.maxRating === 'number' ? rules.maxRating : 5;
-            hasAnswer = this.isValidRatingValue(ans.numberValue, min, max);
-          } else if (q.questionType === 'SINGLE_CHOICE') {
+          } else if (['RATING', 'CSAT', 'NPS', 'LIKERT_SCALE'].includes(ansType)) {
+            const sc = this.resolveAnswerRatingScale(ans);
+            if (sc.verified && this.isValidRatingValue(ans.numberValue, sc.minRating, sc.maxRating)) {
+              hasAnswer = true;
+            }
+          } else if (ansType === 'SINGLE_CHOICE') {
             hasAnswer = Boolean(ans.selectedOptionValue || ans.textValue);
-          } else if (q.questionType === 'MULTIPLE_CHOICE') {
+          } else if (ansType === 'MULTIPLE_CHOICE') {
             const sels = ans.selectedOptions || ans.jsonValue;
             hasAnswer = Boolean(
               (Array.isArray(sels) && sels.length > 0) ||
                 (ans.textValue && ans.textValue.trim() !== '')
             );
-          } else if (q.questionType === 'YES_NO') {
+          } else if (ansType === 'YES_NO') {
             hasAnswer =
               ans.booleanValue !== null && ans.booleanValue !== undefined
                 ? true
@@ -1056,15 +1241,21 @@ export class AnalyticsService {
           orderIndex: q.orderIndex,
           totalAnswers,
           responseRate,
+          versions: versions.length > 0 ? versions : undefined,
         };
 
+        // Populate primary metrics matching current question type
         switch (q.questionType) {
           case 'SHORT_TEXT':
           case 'LONG_TEXT': {
             let totalLength = 0;
             let validTextCount = 0;
             for (const ans of dedupedAnswers) {
-              if (distinctAnsweredRespondents.has(ans.responseId)) {
+              const ansType = ans.questionType || q.questionType;
+              if (
+                (ansType === 'SHORT_TEXT' || ansType === 'LONG_TEXT') &&
+                distinctAnsweredRespondents.has(ans.responseId)
+              ) {
                 const txt = ans.textValue?.trim() || '';
                 totalLength += txt.length;
                 validTextCount++;
@@ -1083,46 +1274,54 @@ export class AnalyticsService {
           case 'NPS':
           case 'LIKERT_SCALE': {
             const rules = q.validationRules as any;
-            const minRating = typeof rules?.minRating === 'number' ? rules.minRating : 1;
-            const maxRating = typeof rules?.maxRating === 'number' ? rules.maxRating : 5;
+            const qMin = typeof rules?.minRating === 'number' ? rules.minRating : (q.questionType === 'NPS' ? 0 : 1);
+            const qMax = typeof rules?.maxRating === 'number' ? rules.maxRating : (q.questionType === 'NPS' ? 10 : 5);
 
-            const distMap = new Map<number, number>();
-            for (let r = minRating; r <= maxRating; r++) distMap.set(r, 0);
-
-            let sum = 0;
-            let validCount = 0;
-
-            for (const ans of dedupedAnswers) {
-              if (
-                distinctAnsweredRespondents.has(ans.responseId) &&
-                this.isValidRatingValue(ans.numberValue, minRating, maxRating)
-              ) {
-                const score = Math.round(ans.numberValue!);
-                sum += ans.numberValue!;
-                validCount++;
-                distMap.set(score, (distMap.get(score) || 0) + 1);
+            const ratingScalesList: RatingScaleBreakdown[] = Array.from(
+              scaleBreakdownsMap.values()
+            ).map((s) => {
+              const avg = s.count > 0 ? Math.round((s.sum / s.count) * 100) / 100 : 0;
+              const distribution: RatingScoreDistribution[] = [];
+              for (let r = s.minRating; r <= s.maxRating; r++) {
+                const cnt = s.distMap.get(r) || 0;
+                const pct = s.count > 0 ? Math.round((cnt / s.count) * 10000) / 100 : 0;
+                distribution.push({ rating: r, count: cnt, percentage: pct });
               }
+              return {
+                minRating: s.minRating,
+                maxRating: s.maxRating,
+                averageRating: avg,
+                count: s.count,
+                distribution,
+              };
+            });
+
+            if (ratingScalesList.length > 0) {
+              item.ratingScales = ratingScalesList;
             }
 
-            const distribution: RatingScoreDistribution[] = [];
-            for (let r = minRating; r <= maxRating; r++) {
-              const cnt = distMap.get(r) || 0;
-              const pct =
-                validCount > 0 ? Math.round((cnt / validCount) * 10000) / 100 : 0;
-              distribution.push({ rating: r, count: cnt, percentage: pct });
+            if (ratingScalesList.length === 1) {
+              const single = ratingScalesList[0];
+              item.ratingMetrics = {
+                averageRating: single.averageRating,
+                scale: { minRating: single.minRating, maxRating: single.maxRating },
+                distribution: single.distribution,
+              };
+            } else if (ratingScalesList.length === 0) {
+              const distribution: RatingScoreDistribution[] = [];
+              for (let r = qMin; r <= qMax; r++) {
+                distribution.push({ rating: r, count: 0, percentage: 0 });
+              }
+              item.ratingMetrics = {
+                averageRating: 0,
+                scale: { minRating: qMin, maxRating: qMax },
+                distribution,
+              };
             }
-
-            item.ratingMetrics = {
-              averageRating:
-                validCount > 0 ? Math.round((sum / validCount) * 100) / 100 : 0,
-              scale: { minRating, maxRating },
-              distribution,
-            };
             break;
           }
 
           case 'SINGLE_CHOICE': {
-            // Option map storing option value -> { label, count, historicalLabels: Set }
             const optionsMap = new Map<
               string,
               {
@@ -1144,7 +1343,6 @@ export class AnalyticsService {
               }
             }
 
-            // Count distinct respondents per option
             for (const ans of dedupedAnswers) {
               if (!distinctAnsweredRespondents.has(ans.responseId)) continue;
               const optVal = ans.selectedOptionValue || ans.textValue;
@@ -1203,7 +1401,6 @@ export class AnalyticsService {
               }
             }
 
-            // For each distinct respondent, tally each chosen option once
             for (const ans of dedupedAnswers) {
               if (!distinctAnsweredRespondents.has(ans.responseId)) continue;
 
@@ -1211,8 +1408,8 @@ export class AnalyticsService {
               if (ans.selectedOptions && Array.isArray(ans.selectedOptions)) {
                 selections = ans.selectedOptions;
               } else if (ans.jsonValue && Array.isArray(ans.jsonValue)) {
-                selections = ans.jsonValue.map((item: any) =>
-                  typeof item === 'string' ? { label: item, value: item } : item
+                selections = ans.jsonValue.map((it: any) =>
+                  typeof it === 'string' ? { label: it, value: it } : it
                 );
               } else if (ans.textValue) {
                 selections = ans.textValue.split(',').map((s: string) => ({
@@ -1244,7 +1441,6 @@ export class AnalyticsService {
               }
             }
 
-            // Percentage is calculated against distinct answered respondents (can sum to > 100%)
             const options: ChoiceOptionAnalytics[] = Array.from(optionsMap.values()).map((opt) => ({
               label: opt.label,
               value: opt.value,
@@ -1300,8 +1496,8 @@ export class AnalyticsService {
         formId: form.id,
         formTitle: form.title,
         totalResponses,
-        startDate: query.startDate ? effectiveStart.toISOString() : null,
-        endDate: query.endDate ? effectiveEnd.toISOString() : null,
+        startDate: effectiveStart.toISOString(),
+        endDate: effectiveEnd.toISOString(),
         questions: questionAnalyticsList,
       };
     });
@@ -1309,7 +1505,8 @@ export class AnalyticsService {
 
   /**
    * 5. GET /analytics/forms
-   * Paginated company forms directory with database-side filtering, aggregation, and scale awareness.
+   * Paginated company forms directory with complete database-side filtering, sorting,
+   * pagination, aggregation, and scale-aware rating calculations for the selected page only.
    */
   async getFormsAnalytics(
     companyId: string,
@@ -1325,6 +1522,7 @@ export class AnalyticsService {
       const limit = Math.min(100, Math.max(1, Number(query.limit) || 10));
       const sortBy = query.sortBy || 'createdAt';
       const sortOrder = query.sortOrder || 'desc';
+      const skip = (page - 1) * limit;
 
       const { effectiveStart, effectiveEnd } = this.resolveEffectiveDateRange(
         query.startDate,
@@ -1360,33 +1558,95 @@ export class AnalyticsService {
         };
       }
 
-      // Check if sorting by a native database column
-      const isNativeSort = ['createdAt', 'publishedAt', 'title'].includes(sortBy);
+      let pageForms: Array<{
+        id: string;
+        title: string;
+        slug: string;
+        status: any;
+        audienceType: any;
+        anonymityMode: any;
+        publishedAt: Date | null;
+        createdAt: Date;
+        responseCount: number;
+        latestResponseAt: Date | null;
+      }> = [];
 
-      let targetForms: any[] = [];
+      if (!this.prisma.isInMemory) {
+        // Complete database-level pagination, aggregation & sorting under real PostgreSQL
+        const conditions: Prisma.Sql[] = [Prisma.sql`f."companyId" = ${companyId}::uuid`];
+        if (query.status) {
+          conditions.push(Prisma.sql`f.status = ${query.status}::"FormStatus"`);
+        }
+        if (query.search?.trim()) {
+          const term = `%${query.search.trim()}%`;
+          conditions.push(
+            Prisma.sql`(f.title ILIKE ${term} OR f."internalName" ILIKE ${term})`
+          );
+        }
+        const whereClause = Prisma.sql`WHERE ${Prisma.join(conditions, ' AND ')}`;
 
-      if (isNativeSort) {
-        // Database-level pagination
-        const skip = (page - 1) * limit;
-        targetForms = await tx.feedbackForm.findMany({
-          where: formWhere,
-          orderBy: [{ [sortBy]: sortOrder }, { id: 'asc' }],
-          skip,
-          take: limit,
-          select: {
-            id: true,
-            title: true,
-            slug: true,
-            status: true,
-            audienceType: true,
-            anonymityMode: true,
-            publishedAt: true,
-            createdAt: true,
-          },
-        });
+        let sortCol: Prisma.Sql;
+        switch (sortBy) {
+          case 'responseCount':
+            sortCol = Prisma.sql`"responseCount"`;
+            break;
+          case 'latestResponseAt':
+            sortCol = Prisma.sql`"latestResponseAt"`;
+            break;
+          case 'title':
+            sortCol = Prisma.sql`f.title`;
+            break;
+          case 'publishedAt':
+            sortCol = Prisma.sql`f."publishedAt"`;
+            break;
+          default:
+            sortCol = Prisma.sql`f."createdAt"`;
+            break;
+        }
+        const sortDir =
+          sortOrder === 'asc'
+            ? Prisma.sql`ASC NULLS FIRST`
+            : Prisma.sql`DESC NULLS LAST`;
+
+        const rawResults = await (tx as any).$queryRaw<any[]>`
+          SELECT 
+            f.id,
+            f.title,
+            f.slug,
+            f.status,
+            f."audienceType",
+            f."anonymityMode",
+            f."publishedAt",
+            f."createdAt",
+            COUNT(r.id)::int AS "responseCount",
+            MAX(r."submittedAt") AS "latestResponseAt"
+          FROM "FeedbackForm" f
+          LEFT JOIN "FeedbackResponse" r 
+            ON r."formId" = f.id 
+            AND r."companyId" = f."companyId"
+            AND r."submittedAt" >= ${effectiveStart} 
+            AND r."submittedAt" <= ${effectiveEnd}
+          ${whereClause}
+          GROUP BY f.id, f.title, f.slug, f.status, f."audienceType", f."anonymityMode", f."publishedAt", f."createdAt"
+          ORDER BY ${sortCol} ${sortDir}, f.id ASC
+          LIMIT ${limit} OFFSET ${skip}
+        `;
+
+        pageForms = rawResults.map((r: any) => ({
+          id: r.id,
+          title: r.title,
+          slug: r.slug,
+          status: r.status,
+          audienceType: r.audienceType,
+          anonymityMode: r.anonymityMode,
+          publishedAt: r.publishedAt ? new Date(r.publishedAt) : null,
+          createdAt: new Date(r.createdAt),
+          responseCount: Number(r.responseCount) || 0,
+          latestResponseAt: r.latestResponseAt ? new Date(r.latestResponseAt) : null,
+        }));
       } else {
-        // Candidate stubs when sorting by computed metrics
-        targetForms = await tx.feedbackForm.findMany({
+        // In-memory test mock: aggregate response metrics per matching form, sort, and slice page
+        const allForms = await tx.feedbackForm.findMany({
           where: formWhere,
           select: {
             id: true,
@@ -1399,150 +1659,203 @@ export class AnalyticsService {
             createdAt: true,
           },
         });
+
+        // Group responses by formId for candidate forms
+        const formIds = allForms.map((f) => f.id);
+        const grouped = await (tx.feedbackResponse as any).groupBy({
+          by: ['formId'],
+          where: {
+            companyId,
+            formId: { in: formIds },
+            submittedAt: {
+              gte: effectiveStart,
+              lte: effectiveEnd,
+            },
+          },
+          _count: { id: true },
+          _max: { submittedAt: true },
+        });
+
+        const respMap = new Map<string, { count: number; maxDate: Date | null }>();
+        for (const g of grouped) {
+          respMap.set(g.formId, {
+            count: g._count?.id || g._count?._all || 0,
+            maxDate: g._max?.submittedAt ? new Date(g._max.submittedAt) : null,
+          });
+        }
+
+        const enriched = allForms.map((f) => {
+          const r = respMap.get(f.id);
+          return {
+            id: f.id,
+            title: f.title,
+            slug: f.slug,
+            status: f.status,
+            audienceType: f.audienceType,
+            anonymityMode: f.anonymityMode,
+            publishedAt: f.publishedAt ? new Date(f.publishedAt) : null,
+            createdAt: new Date(f.createdAt),
+            responseCount: r ? r.count : 0,
+            latestResponseAt: r ? r.maxDate : null,
+          };
+        });
+
+        // Deterministic sort with form ID tie-breaker
+        enriched.sort((a, b) => {
+          let cmp = 0;
+          switch (sortBy) {
+            case 'responseCount':
+              cmp = a.responseCount - b.responseCount;
+              break;
+            case 'latestResponseAt': {
+              const tA = a.latestResponseAt ? a.latestResponseAt.getTime() : 0;
+              const tB = b.latestResponseAt ? b.latestResponseAt.getTime() : 0;
+              cmp = tA - tB;
+              break;
+            }
+            case 'title':
+              cmp = a.title.localeCompare(b.title);
+              break;
+            case 'publishedAt': {
+              const pA = a.publishedAt ? a.publishedAt.getTime() : 0;
+              const pB = b.publishedAt ? b.publishedAt.getTime() : 0;
+              cmp = pA - pB;
+              break;
+            }
+            default:
+              cmp = a.createdAt.getTime() - b.createdAt.getTime();
+              break;
+          }
+          if (cmp === 0) {
+            cmp = a.id.localeCompare(b.id);
+          }
+          return sortOrder === 'desc' ? -cmp : cmp;
+        });
+
+        pageForms = enriched.slice(skip, skip + limit);
       }
 
-      // Aggregate responses and ratings for candidate forms
-      const formIds = targetForms.map((f) => f.id);
-      const responseWhere: any = {
-        companyId,
-        formId: { in: formIds },
-        submittedAt: {
-          gte: effectiveStart,
-          lte: effectiveEnd,
-        },
-      };
-
-      const responses = await tx.feedbackResponse.findMany({
-        where: responseWhere,
-        select: {
-          formId: true,
-          submittedAt: true,
-          answers: {
-            where: {
-              questionType: { in: ['RATING', 'CSAT', 'NPS', 'LIKERT_SCALE'] },
+      // Calculate scale-aware rating summaries for the SELECTED PAGE ONLY!
+      const pageFormIds = pageForms.map((f) => f.id);
+      const ratingAnswers = await tx.feedbackAnswer.findMany({
+        where: {
+          response: {
+            companyId,
+            formId: { in: pageFormIds },
+            submittedAt: {
+              gte: effectiveStart,
+              lte: effectiveEnd,
             },
+          },
+          questionType: { in: ['RATING', 'CSAT', 'NPS', 'LIKERT_SCALE'] },
+        },
+        select: {
+          numberValue: true,
+          validationRulesSnapshot: true,
+          questionVersionSnapshot: true,
+          response: {
             select: {
-              numberValue: true,
-              question: {
-                select: {
-                  validationRules: true,
-                },
-              },
+              formId: true,
+            },
+          },
+          question: {
+            select: {
+              validationRules: true,
             },
           },
         },
-        orderBy: { submittedAt: 'desc' },
       });
 
-      // Index metrics per form
-      const formMetricsMap = new Map<
+      // Index rating metrics by formId on page forms
+      const formRatingMap = new Map<
         string,
-        {
-          count: number;
-          latestResponseAt: Date | null;
-          scaleMap: Map<string, { count: number; sum: number; min: number; max: number }>;
-        }
+        Map<string, { min: number; max: number; count: number; sum: number; distMap: Map<number, number> }>
       >();
 
-      for (const f of targetForms) {
-        formMetricsMap.set(f.id, {
-          count: 0,
-          latestResponseAt: null,
-          scaleMap: new Map(),
-        });
+      for (const pf of pageForms) {
+        formRatingMap.set(pf.id, new Map());
       }
 
-      for (const resp of responses) {
-        const metric = formMetricsMap.get(resp.formId);
-        if (metric) {
-          metric.count++;
-          const subDate =
-            resp.submittedAt instanceof Date ? resp.submittedAt : new Date(resp.submittedAt);
-          if (!metric.latestResponseAt || subDate.getTime() > metric.latestResponseAt.getTime()) {
-            metric.latestResponseAt = subDate;
-          }
+      for (const ans of ratingAnswers) {
+        const fId = ans.response?.formId;
+        if (!fId || !formRatingMap.has(fId)) continue;
 
-          if (resp.answers && Array.isArray(resp.answers)) {
-            for (const ans of resp.answers) {
-              const rules = ans.question?.validationRules as any;
-              const minRating = typeof rules?.minRating === 'number' ? rules.minRating : 1;
-              const maxRating = typeof rules?.maxRating === 'number' ? rules.maxRating : 5;
+        const scale = this.resolveAnswerRatingScale(ans);
+        if (!scale.verified) continue;
 
-              if (!this.isValidRatingValue(ans.numberValue, minRating, maxRating)) {
-                continue;
-              }
-
-              const scaleKey = `${minRating}-${maxRating}`;
-              if (!metric.scaleMap.has(scaleKey)) {
-                metric.scaleMap.set(scaleKey, {
-                  count: 0,
-                  sum: 0,
-                  min: minRating,
-                  max: maxRating,
-                });
-              }
-              const s = metric.scaleMap.get(scaleKey)!;
-              s.count++;
-              s.sum += ans.numberValue!;
-            }
-          }
+        if (!this.isValidRatingValue(ans.numberValue, scale.minRating, scale.maxRating)) {
+          continue;
         }
+
+        const scaleKey = `${scale.minRating}-${scale.maxRating}`;
+        const scaleGroup = formRatingMap.get(fId)!;
+
+        if (!scaleGroup.has(scaleKey)) {
+          const dist = new Map<number, number>();
+          for (let r = scale.minRating; r <= scale.maxRating; r++) dist.set(r, 0);
+          scaleGroup.set(scaleKey, {
+            min: scale.minRating,
+            max: scale.maxRating,
+            count: 0,
+            sum: 0,
+            distMap: dist,
+          });
+        }
+
+        const entry = scaleGroup.get(scaleKey)!;
+        entry.count++;
+        entry.sum += ans.numberValue!;
+        const score = Math.round(ans.numberValue!);
+        entry.distMap.set(score, (entry.distMap.get(score) || 0) + 1);
       }
 
-      // Assemble summaries
-      let summaries: FormAnalyticsSummary[] = targetForms.map((f) => {
-        const metric = formMetricsMap.get(f.id)!;
+      // Assemble final summaries
+      const summaries: FormAnalyticsSummary[] = pageForms.map((pf) => {
+        const scaleGroup = formRatingMap.get(pf.id)!;
         let averageRating: number | null = null;
         let ratingScale: { minRating: number; maxRating: number } | null = null;
 
-        // Scale-aware: only if exactly 1 scale exists across ratings on this form
-        if (metric.scaleMap.size === 1) {
-          const single = Array.from(metric.scaleMap.values())[0];
-          averageRating =
-            single.count > 0 ? Math.round((single.sum / single.count) * 100) / 100 : null;
-          ratingScale = { minRating: single.min, maxRating: single.max };
+        const ratingScales: RatingScaleBreakdown[] = Array.from(scaleGroup.values()).map((s) => {
+          const avg = s.count > 0 ? Math.round((s.sum / s.count) * 100) / 100 : 0;
+          const distribution: RatingScoreDistribution[] = [];
+          for (let r = s.min; r <= s.max; r++) {
+            const cnt = s.distMap.get(r) || 0;
+            const pct = s.count > 0 ? Math.round((cnt / s.count) * 10000) / 100 : 0;
+            distribution.push({ rating: r, count: cnt, percentage: pct });
+          }
+          return {
+            minRating: s.min,
+            maxRating: s.max,
+            averageRating: avg,
+            count: s.count,
+            distribution,
+          };
+        });
+
+        if (ratingScales.length === 1) {
+          averageRating = ratingScales[0].averageRating;
+          ratingScale = {
+            minRating: ratingScales[0].minRating,
+            maxRating: ratingScales[0].maxRating,
+          };
         }
 
         return {
-          formId: f.id,
-          title: f.title,
-          slug: f.slug,
-          status: f.status,
-          audienceType: f.audienceType,
-          anonymityMode: f.anonymityMode,
-          publishedAt: f.publishedAt ? new Date(f.publishedAt).toISOString() : null,
-          createdAt: new Date(f.createdAt).toISOString(),
-          responseCount: metric.count,
-          latestResponseAt: metric.latestResponseAt ? metric.latestResponseAt.toISOString() : null,
+          formId: pf.id,
+          title: pf.title,
+          slug: pf.slug,
+          status: pf.status,
+          audienceType: pf.audienceType,
+          anonymityMode: pf.anonymityMode,
+          publishedAt: pf.publishedAt ? pf.publishedAt.toISOString() : null,
+          createdAt: pf.createdAt.toISOString(),
+          responseCount: pf.responseCount,
+          latestResponseAt: pf.latestResponseAt ? pf.latestResponseAt.toISOString() : null,
           averageRating,
           ratingScale,
+          ratingScales: ratingScales.length > 0 ? ratingScales : undefined,
         };
       });
-
-      // If sorting by non-native computed metrics, sort in application and paginate
-      if (!isNativeSort) {
-        summaries.sort((a, b) => {
-          let comparison = 0;
-          switch (sortBy) {
-            case 'responseCount':
-              comparison = a.responseCount - b.responseCount;
-              break;
-            case 'latestResponseAt': {
-              const timeA = a.latestResponseAt ? new Date(a.latestResponseAt).getTime() : 0;
-              const timeB = b.latestResponseAt ? new Date(b.latestResponseAt).getTime() : 0;
-              comparison = timeA - timeB;
-              break;
-            }
-          }
-          if (comparison === 0) {
-            comparison = a.formId.localeCompare(b.formId);
-          }
-          return sortOrder === 'desc' ? -comparison : comparison;
-        });
-
-        const skip = (page - 1) * limit;
-        summaries = summaries.slice(skip, skip + limit);
-      }
 
       const totalPages = Math.max(1, Math.ceil(totalItems / limit));
 

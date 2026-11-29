@@ -1568,12 +1568,24 @@ export class PrismaService extends PrismaClient implements OnModuleInit, OnModul
           for (let i = 0; i < args.data.answers.create.length; i++) {
             const ansData = args.data.answers.create[i];
             const aId = ansData.id || `ans_${Date.now()}_${i}_${Math.random().toString(36).slice(2, 9)}`;
+            const qDef = this.memoryStore.questions.get(ansData.questionId);
+            const vSnap =
+              ansData.validationRulesSnapshot !== undefined
+                ? ansData.validationRulesSnapshot
+                : qDef?.validationRules || null;
+            const verSnap =
+              ansData.questionVersionSnapshot !== undefined
+                ? ansData.questionVersionSnapshot
+                : qDef?.version ?? 1;
+
             this.memoryStore.answers.set(aId, {
               id: aId,
               responseId: id,
               questionId: ansData.questionId,
               questionTitle: ansData.questionTitle || null,
               questionType: ansData.questionType || null,
+              questionVersionSnapshot: verSnap,
+              validationRulesSnapshot: vSnap,
               selectedOptionLabel: ansData.selectedOptionLabel || null,
               selectedOptionValue: ansData.selectedOptionValue || null,
               selectedOptions: ansData.selectedOptions || null,
@@ -1776,6 +1788,54 @@ export class PrismaService extends PrismaClient implements OnModuleInit, OnModul
         }
         return count;
       },
+      groupBy: async (args: { by: string[]; _count?: any; _max?: any; where?: any }) => {
+        if (!this.isInMemory) return realFeedbackResponse.groupBy(args as any);
+        let list = Array.from(this.memoryStore.responses.values());
+        if (args?.where) {
+          list = list.filter((r) => {
+            if (args.where.id && r.id !== args.where.id) return false;
+            if (args.where.companyId && r.companyId !== args.where.companyId) return false;
+            if (args.where.formId) {
+              if (typeof args.where.formId === 'string' && r.formId !== args.where.formId) return false;
+              if (args.where.formId?.in && Array.isArray(args.where.formId.in) && !args.where.formId.in.includes(r.formId)) return false;
+            }
+            if (args.where.status) {
+              if (typeof args.where.status === 'string' && r.status !== args.where.status) return false;
+              if (args.where.status?.in && Array.isArray(args.where.status.in) && !args.where.status.in.includes(r.status)) return false;
+            }
+            if (args.where.submittedAt) {
+              const subTime = r.submittedAt instanceof Date ? r.submittedAt.getTime() : new Date(r.submittedAt).getTime();
+              if (args.where.submittedAt.gte) {
+                const gteTime = args.where.submittedAt.gte instanceof Date ? args.where.submittedAt.gte.getTime() : new Date(args.where.submittedAt.gte).getTime();
+                if (!(subTime >= gteTime)) return false;
+              }
+              if (args.where.submittedAt.lte) {
+                const lteTime = args.where.submittedAt.lte instanceof Date ? args.where.submittedAt.lte.getTime() : new Date(args.where.submittedAt.lte).getTime();
+                if (!(subTime <= lteTime)) return false;
+              }
+            }
+            return true;
+          });
+        }
+        const groupMap = new Map<string, { key: any; count: number; maxDate: Date | null }>();
+        for (const item of list) {
+          const keyVal = (item as any)[args.by[0]];
+          if (!groupMap.has(keyVal)) {
+            groupMap.set(keyVal, { key: keyVal, count: 0, maxDate: null });
+          }
+          const g = groupMap.get(keyVal)!;
+          g.count++;
+          const d = item.submittedAt instanceof Date ? item.submittedAt : new Date(item.submittedAt);
+          if (!g.maxDate || d.getTime() > g.maxDate.getTime()) {
+            g.maxDate = d;
+          }
+        }
+        return Array.from(groupMap.values()).map((g) => ({
+          [args.by[0]]: g.key,
+          _count: { _all: g.count, id: g.count },
+          _max: { submittedAt: g.maxDate },
+        }));
+      },
       deleteMany: async (args?: { where?: any }) => {
         if (!this.isInMemory) return realFeedbackResponse.deleteMany(args as any);
         let count = 0;
@@ -1801,12 +1861,24 @@ export class PrismaService extends PrismaClient implements OnModuleInit, OnModul
       create: async (args: { data: any }) => {
         if (!this.isInMemory) return realFeedbackAnswer.create(args as any);
         const id = args.data.id || `ans_${Date.now()}_${Math.random().toString(36).slice(2, 9)}`;
+        const qDef = this.memoryStore.questions.get(args.data.questionId);
+        const vSnap =
+          args.data.validationRulesSnapshot !== undefined
+            ? args.data.validationRulesSnapshot
+            : qDef?.validationRules || null;
+        const verSnap =
+          args.data.questionVersionSnapshot !== undefined
+            ? args.data.questionVersionSnapshot
+            : qDef?.version ?? 1;
+
         const ans = {
           id,
           responseId: args.data.responseId,
           questionId: args.data.questionId,
           questionTitle: args.data.questionTitle || null,
           questionType: args.data.questionType || null,
+          questionVersionSnapshot: verSnap,
+          validationRulesSnapshot: vSnap,
           selectedOptionLabel: args.data.selectedOptionLabel || null,
           selectedOptionValue: args.data.selectedOptionValue || null,
           selectedOptions: args.data.selectedOptions || null,
@@ -1819,7 +1891,7 @@ export class PrismaService extends PrismaClient implements OnModuleInit, OnModul
         this.memoryStore.answers.set(id, ans);
         return { ...ans };
       },
-      findMany: async (args?: { where?: any; include?: any }) => {
+      findMany: async (args?: { where?: any; include?: any; select?: any }) => {
         if (!this.isInMemory) return realFeedbackAnswer.findMany(args as any);
         let list = Array.from(this.memoryStore.answers.values());
         if (args?.where) {
@@ -1840,7 +1912,10 @@ export class PrismaService extends PrismaClient implements OnModuleInit, OnModul
               const resp = this.memoryStore.responses.get(a.responseId);
               if (!resp) return false;
               if (args.where.response.companyId && resp.companyId !== args.where.response.companyId) return false;
-              if (args.where.response.formId && resp.formId !== args.where.response.formId) return false;
+              if (args.where.response.formId) {
+                if (typeof args.where.response.formId === 'string' && resp.formId !== args.where.response.formId) return false;
+                if (args.where.response.formId?.in && Array.isArray(args.where.response.formId.in) && !args.where.response.formId.in.includes(resp.formId)) return false;
+              }
               if (args.where.response.submittedAt) {
                 const subTime = resp.submittedAt instanceof Date ? resp.submittedAt.getTime() : new Date(resp.submittedAt).getTime();
                 if (args.where.response.submittedAt.gte) {
@@ -1858,10 +1933,10 @@ export class PrismaService extends PrismaClient implements OnModuleInit, OnModul
         }
         return list.map((a) => {
           const res: any = { ...a };
-          if (args?.include?.response) {
+          if (args?.include?.response || args?.select?.response) {
             res.response = this.memoryStore.responses.get(a.responseId) || null;
           }
-          if (args?.include?.question) {
+          if (args?.include?.question || args?.select?.question) {
             res.question = this.memoryStore.questions.get(a.questionId) || null;
           }
           return res;

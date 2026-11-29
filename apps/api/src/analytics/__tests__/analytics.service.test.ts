@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { BadRequestException } from '@nestjs/common';
+import { Prisma } from '@feedbackhub/database';
 import { AnalyticsService } from '../analytics.service';
 import { PrismaService } from '../../prisma/prisma.service';
 
@@ -768,6 +769,388 @@ describe('AnalyticsService', () => {
       const res = await service.getFormsAnalytics(tenantA, {});
       const hasTenantBForm = res.forms.some((f) => f.formId === formB1Id);
       expect(hasTenantBForm).toBe(false);
+    });
+  });
+
+  describe('8. Historical Question Versioning & Scale Evolution', () => {
+    it('isolates 1-5 and 0-10 rating answers on the same question when question scale is changed over time', async () => {
+      const evolvingFormId = 'f0000001-9999-8888-7777-666655554444';
+      const evolvingQId = 'q0000001-9999-8888-7777-666655554444';
+
+      await prisma.feedbackForm.create({
+        data: {
+          id: evolvingFormId,
+          companyId: tenantA,
+          title: 'Evolving Question Form',
+          slug: 'evolving-question-form',
+          status: 'PUBLISHED',
+          questions: {
+            create: [
+              {
+                id: evolvingQId,
+                questionType: 'RATING',
+                title: 'Customer Satisfaction Score',
+                validationRules: { minRating: 0, maxRating: 10 },
+                version: 2, // Changed from version 1 (1-5) to version 2 (0-10)
+              },
+            ],
+          },
+        },
+      });
+
+      // Submit answer 1 under Version 1 (1-5 scale)
+      await prisma.feedbackResponse.create({
+        data: {
+          id: 'r-evolve-1111-2222-3333-444455556666',
+          companyId: tenantA,
+          formId: evolvingFormId,
+          submissionToken: 'sub_evolve_1',
+          submittedAt: new Date('2026-03-01T10:00:00.000Z'),
+          answers: {
+            create: [
+              {
+                questionId: evolvingQId,
+                questionTitle: 'Customer Satisfaction Score (v1)',
+                questionType: 'RATING',
+                questionVersionSnapshot: 1,
+                validationRulesSnapshot: { minRating: 1, maxRating: 5 },
+                numberValue: 5,
+              },
+            ],
+          },
+        },
+      });
+
+      // Submit answer 2 under Version 2 (0-10 scale)
+      await prisma.feedbackResponse.create({
+        data: {
+          id: 'r-evolve-2222-2222-3333-444455556666',
+          companyId: tenantA,
+          formId: evolvingFormId,
+          submissionToken: 'sub_evolve_2',
+          submittedAt: new Date('2026-03-02T10:00:00.000Z'),
+          answers: {
+            create: [
+              {
+                questionId: evolvingQId,
+                questionTitle: 'Customer Satisfaction Score',
+                questionType: 'RATING',
+                questionVersionSnapshot: 2,
+                validationRulesSnapshot: { minRating: 0, maxRating: 10 },
+                numberValue: 10,
+              },
+            ],
+          },
+        },
+      });
+
+      // Also submit legacy answer without snapshot (unverified)
+      await prisma.feedbackResponse.create({
+        data: {
+          id: 'r-evolve-3333-2222-3333-444455556666',
+          companyId: tenantA,
+          formId: evolvingFormId,
+          submissionToken: 'sub_evolve_3',
+          submittedAt: new Date('2026-03-03T10:00:00.000Z'),
+          answers: {
+            create: [
+              {
+                questionId: evolvingQId,
+                questionTitle: 'Legacy Answer',
+                questionType: 'RATING',
+                questionVersionSnapshot: null,
+                validationRulesSnapshot: Prisma.JsonNull,
+                numberValue: 3,
+              },
+            ],
+          },
+        },
+      });
+
+      // 1. Overview check
+      const overview = await service.getOverview(tenantA, {
+        formId: evolvingFormId,
+        startDate: '2026-03-01',
+        endDate: '2026-03-05',
+      });
+      // Incompatible scales -> averageRating must be null
+      expect(overview.averageRating).toBeNull();
+      expect(overview.ratingScales).toHaveLength(2);
+      const scale5 = overview.ratingScales?.find((s) => s.maxRating === 5);
+      const scale10 = overview.ratingScales?.find((s) => s.maxRating === 10);
+      expect(scale5?.averageRating).toBe(5);
+      expect(scale5?.count).toBe(1);
+      expect(scale10?.averageRating).toBe(10);
+      expect(scale10?.count).toBe(1);
+
+      // 2. Question analytics check
+      const qAnalytics = await service.getQuestionAnalytics(tenantA, evolvingFormId, {
+        formId: evolvingFormId,
+        startDate: '2026-03-01',
+        endDate: '2026-03-05',
+      });
+      const qItem = qAnalytics.questions.find((q) => q.questionId === evolvingQId);
+      expect(qItem).toBeDefined();
+      expect(qItem?.versions).toBeDefined();
+      expect(qItem?.versions?.length).toBeGreaterThanOrEqual(2);
+      expect(qItem?.ratingScales).toHaveLength(2);
+
+      // 3. Forms analytics check
+      const formAnalytics = await service.getFormsAnalytics(tenantA, {
+        startDate: '2026-03-01',
+        endDate: '2026-03-05',
+      });
+      const targetFormSummary = formAnalytics.forms.find((f) => f.formId === evolvingFormId);
+      expect(targetFormSummary?.averageRating).toBeNull(); // Multiple scales on this form
+      expect(targetFormSummary?.ratingScales).toHaveLength(2);
+    });
+
+    it('preserves historical text answers when a question changed type from SHORT_TEXT to RATING', async () => {
+      const typeShiftFormId = 'f0000002-9999-8888-7777-666655554444';
+      const typeShiftQId = 'q0000002-9999-8888-7777-666655554444';
+
+      await prisma.feedbackForm.create({
+        data: {
+          id: typeShiftFormId,
+          companyId: tenantA,
+          title: 'Type Shift Form',
+          slug: 'type-shift-form',
+          status: 'PUBLISHED',
+          questions: {
+            create: [
+              {
+                id: typeShiftQId,
+                questionType: 'RATING', // Currently a RATING question
+                title: 'Feedback Score',
+                validationRules: { minRating: 1, maxRating: 5 },
+                version: 2,
+              },
+            ],
+          },
+        },
+      });
+
+      // Submit historical text answer under version 1 (SHORT_TEXT)
+      await prisma.feedbackResponse.create({
+        data: {
+          id: 'r-typeshift-1111-2222-3333-444455556666',
+          companyId: tenantA,
+          formId: typeShiftFormId,
+          submissionToken: 'sub_typeshift_1',
+          submittedAt: new Date('2026-03-01T10:00:00.000Z'),
+          answers: {
+            create: [
+              {
+                questionId: typeShiftQId,
+                questionTitle: 'General Comments',
+                questionType: 'SHORT_TEXT',
+                questionVersionSnapshot: 1,
+                textValue: 'Great experience overall!',
+              },
+            ],
+          },
+        },
+      });
+
+      // Submit rating answer under version 2 (RATING)
+      await prisma.feedbackResponse.create({
+        data: {
+          id: 'r-typeshift-2222-2222-3333-444455556666',
+          companyId: tenantA,
+          formId: typeShiftFormId,
+          submissionToken: 'sub_typeshift_2',
+          submittedAt: new Date('2026-03-02T10:00:00.000Z'),
+          answers: {
+            create: [
+              {
+                questionId: typeShiftQId,
+                questionTitle: 'Feedback Score',
+                questionType: 'RATING',
+                questionVersionSnapshot: 2,
+                validationRulesSnapshot: { minRating: 1, maxRating: 5 },
+                numberValue: 4,
+              },
+            ],
+          },
+        },
+      });
+
+      const res = await service.getQuestionAnalytics(tenantA, typeShiftFormId, {
+        formId: typeShiftFormId,
+        startDate: '2026-03-01',
+        endDate: '2026-03-05',
+      });
+
+      const q = res.questions.find((item) => item.questionId === typeShiftQId);
+      expect(q).toBeDefined();
+      expect(q?.versions).toHaveLength(2);
+
+      const vText = q?.versions?.find((v) => v.questionType === 'SHORT_TEXT');
+      expect(vText).toBeDefined();
+      expect(vText?.textMetrics?.textAnswersCount).toBe(1);
+      expect(vText?.textMetrics?.averageLength).toBeGreaterThan(0);
+
+      const vRating = q?.versions?.find((v) => v.questionType === 'RATING');
+      expect(vRating).toBeDefined();
+      expect(vRating?.ratingMetrics?.averageRating).toBe(4);
+    });
+  });
+
+  describe('9. Scale-Specific Trend Series', () => {
+    it('sets legacy averageRating to null when different scales occur in different buckets and provides scale series', async () => {
+      const trendFormId = 'f0000003-9999-8888-7777-666655554444';
+      const trendQ5Id = 'q0000003-9999-8888-7777-666655554444';
+      const trendQ10Id = 'q0000004-9999-8888-7777-666655554444';
+
+      await prisma.feedbackForm.create({
+        data: {
+          id: trendFormId,
+          companyId: tenantA,
+          title: 'Trend Form Multi-scale',
+          slug: 'trend-form-multi-scale',
+          status: 'PUBLISHED',
+          questions: {
+            create: [
+              {
+                id: trendQ5Id,
+                questionType: 'RATING',
+                title: 'Rating 1-5',
+                validationRules: { minRating: 1, maxRating: 5 },
+              },
+              {
+                id: trendQ10Id,
+                questionType: 'RATING',
+                title: 'Rating 0-10',
+                validationRules: { minRating: 0, maxRating: 10 },
+              },
+            ],
+          },
+        },
+      });
+
+      // Day 1: Only 1-5 answers
+      await prisma.feedbackResponse.create({
+        data: {
+          id: 'r-trend-day1-1111-2222-3333-444455556666',
+          companyId: tenantA,
+          formId: trendFormId,
+          submissionToken: 'sub_trend_day1',
+          submittedAt: new Date('2026-04-01T10:00:00.000Z'),
+          answers: {
+            create: [
+              {
+                questionId: trendQ5Id,
+                questionTitle: 'Rating 1-5',
+                questionType: 'RATING',
+                validationRulesSnapshot: { minRating: 1, maxRating: 5 },
+                numberValue: 4,
+              },
+            ],
+          },
+        },
+      });
+
+      // Day 2: Only 0-10 answers
+      await prisma.feedbackResponse.create({
+        data: {
+          id: 'r-trend-day2-2222-2222-3333-444455556666',
+          companyId: tenantA,
+          formId: trendFormId,
+          submissionToken: 'sub_trend_day2',
+          submittedAt: new Date('2026-04-02T10:00:00.000Z'),
+          answers: {
+            create: [
+              {
+                questionId: trendQ10Id,
+                questionTitle: 'Rating 0-10',
+                questionType: 'RATING',
+                validationRulesSnapshot: { minRating: 0, maxRating: 10 },
+                numberValue: 8,
+              },
+            ],
+          },
+        },
+      });
+
+      const res = await service.getTrends(tenantA, {
+        formId: trendFormId,
+        startDate: '2026-04-01',
+        endDate: '2026-04-02',
+        interval: 'day',
+      });
+
+      expect(res.buckets).toHaveLength(2);
+      expect(res.ratingScales).toHaveLength(2);
+
+      // Legacy averageRating across all buckets must be null because the period contains multiple scales!
+      expect(res.buckets[0].averageRating).toBeNull();
+      expect(res.buckets[1].averageRating).toBeNull();
+
+      // But scale-specific metrics exist on both buckets!
+      const bucket1 = res.buckets[0];
+      const b1Scale5 = bucket1.ratingScales?.find((s) => s.maxRating === 5);
+      const b1Scale10 = bucket1.ratingScales?.find((s) => s.maxRating === 10);
+      expect(b1Scale5?.count).toBe(1);
+      expect(b1Scale5?.averageRating).toBe(4);
+      expect(b1Scale10?.count).toBe(0);
+      expect(b1Scale10?.averageRating).toBeNull();
+
+      const bucket2 = res.buckets[1];
+      const b2Scale5 = bucket2.ratingScales?.find((s) => s.maxRating === 5);
+      const b2Scale10 = bucket2.ratingScales?.find((s) => s.maxRating === 10);
+      expect(b2Scale5?.count).toBe(0);
+      expect(b2Scale5?.averageRating).toBeNull();
+      expect(b2Scale10?.count).toBe(1);
+      expect(b2Scale10?.averageRating).toBe(8);
+    });
+  });
+
+  describe('10. Database Pagination for Computed Form Sorting', () => {
+    it('sorts forms by responseCount with deterministic tie-breaking and pagination', async () => {
+      const resDesc = await service.getFormsAnalytics(tenantA, {
+        sortBy: 'responseCount',
+        sortOrder: 'desc',
+        limit: 2,
+        page: 1,
+      });
+
+      expect(resDesc.forms).toHaveLength(2);
+      expect(resDesc.forms[0].responseCount).toBeGreaterThanOrEqual(resDesc.forms[1].responseCount);
+
+      const resAsc = await service.getFormsAnalytics(tenantA, {
+        sortBy: 'responseCount',
+        sortOrder: 'asc',
+        limit: 2,
+        page: 1,
+      });
+
+      expect(resAsc.forms).toHaveLength(2);
+      expect(resAsc.forms[0].responseCount).toBeLessThanOrEqual(resAsc.forms[1].responseCount);
+    });
+
+    it('sorts forms by latestResponseAt with pagination', async () => {
+      const res = await service.getFormsAnalytics(tenantA, {
+        sortBy: 'latestResponseAt',
+        sortOrder: 'desc',
+        limit: 2,
+        page: 1,
+      });
+
+      expect(res.forms).toHaveLength(2);
+    });
+  });
+
+  describe('11. Effective Date Range Transparency', () => {
+    it('returns exact effective ISO string boundaries when dates are omitted in getQuestionAnalytics', async () => {
+      const res = await service.getQuestionAnalytics(tenantA, formA1Id, {
+        formId: formA1Id,
+      });
+
+      expect(res.startDate).toBeTypeOf('string');
+      expect(res.endDate).toBeTypeOf('string');
+      expect(res.startDate).not.toBeNull();
+      expect(res.endDate).not.toBeNull();
+      expect(new Date(res.startDate).getTime()).toBeLessThan(new Date(res.endDate).getTime());
     });
   });
 });

@@ -53,10 +53,19 @@ export interface AnalyticsTrendsQuery extends DateRangeFilter {
   formId?: string;
 }
 
+export interface TrendBucketScaleRating {
+  minRating: number;
+  maxRating: number;
+  averageRating: number | null;
+  count: number;
+  distribution?: RatingScoreDistribution[];
+}
+
 export interface TrendBucket {
   date: string;
   count: number;
   averageRating: number | null;
+  ratingScales?: TrendBucketScaleRating[];
 }
 
 export interface AnalyticsTrendsResponse {
@@ -66,6 +75,7 @@ export interface AnalyticsTrendsResponse {
   formId: string | null;
   buckets: TrendBucket[];
   totalResponses: number;
+  ratingScales?: Array<{ minRating: number; maxRating: number }>;
 }
 
 export interface AnalyticsRatingsQuery extends DateRangeFilter {
@@ -131,6 +141,19 @@ export interface YesNoQuestionMetrics {
   noPercentage: number;
 }
 
+export interface QuestionVersionAnalytics {
+  version: number | null;
+  questionType: QuestionType;
+  questionTitle?: string;
+  validationRules?: Record<string, unknown> | null;
+  totalAnswers: number;
+  answeredRespondents: number;
+  textMetrics?: TextQuestionMetrics;
+  ratingMetrics?: RatingQuestionMetrics;
+  choiceMetrics?: ChoiceQuestionMetrics;
+  yesNoMetrics?: YesNoQuestionMetrics;
+}
+
 export interface QuestionAnalyticsItem {
   questionId: string;
   questionTitle: string;
@@ -144,14 +167,16 @@ export interface QuestionAnalyticsItem {
   ratingMetrics?: RatingQuestionMetrics;
   choiceMetrics?: ChoiceQuestionMetrics;
   yesNoMetrics?: YesNoQuestionMetrics;
+  versions?: QuestionVersionAnalytics[];
+  ratingScales?: RatingScaleBreakdown[];
 }
 
 export interface AnalyticsQuestionsResponse {
   formId: string;
   formTitle: string;
   totalResponses: number;
-  startDate: string | null;
-  endDate: string | null;
+  startDate: string;
+  endDate: string;
   questions: QuestionAnalyticsItem[];
 }
 
@@ -189,6 +214,7 @@ export interface FormAnalyticsSummary {
     minRating: number;
     maxRating: number;
   } | null;
+  ratingScales?: RatingScaleBreakdown[];
 }
 
 export interface PaginationMeta {

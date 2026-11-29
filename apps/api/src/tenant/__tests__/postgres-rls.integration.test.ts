@@ -499,6 +499,24 @@ describe.skipIf(!hasRealPostgres)('PostgreSQL Row-Level Security (RLS) Integrati
     it('allows Tenant B to retrieve its own analytics strictly isolated from Tenant A', async () => {
       const overviewB = await analyticsService.getOverview(tenantB.id, {});
       expect(overviewB.totalResponses).toBe(1);
+      expect(overviewB.averageRating).toBeNull(); // Form B has no rating answers
+    });
+
+    it('allows Tenant A to retrieve its trends without seeing Tenant B response trends', async () => {
+      const trendsA = await analyticsService.getTrends(tenantA.id, {});
+      expect(trendsA.totalResponses).toBe(1);
+      const trendsB = await analyticsService.getTrends(tenantB.id, {});
+      expect(trendsB.totalResponses).toBe(1);
+    });
+
+    it('allows Tenant A to retrieve its ratings breakdown while Tenant B receives zero ratings', async () => {
+      const ratingsA = await analyticsService.getRatings(tenantA.id, {});
+      expect(ratingsA.totalRatings).toBe(1);
+      expect(ratingsA.overallAverage).toBe(5);
+
+      const ratingsB = await analyticsService.getRatings(tenantB.id, {});
+      expect(ratingsB.totalRatings).toBe(0);
+      expect(ratingsB.overallAverage).toBeNull();
     });
 
     it('prevents Tenant A from retrieving question analytics for Tenant B form', async () => {
@@ -507,8 +525,33 @@ describe.skipIf(!hasRealPostgres)('PostgreSQL Row-Level Security (RLS) Integrati
       ).rejects.toThrow();
     });
 
-    it('fails closed when tenantId is missing or empty', async () => {
+    it('isolates forms analytics so Tenant A never sees Tenant B forms in paginated directory', async () => {
+      const formsA = await analyticsService.getFormsAnalytics(tenantA.id, {});
+      const hasFormB = formsA.forms.some((f: any) => f.formId === formB.id);
+      expect(hasFormB).toBe(false);
+
+      const formsB = await analyticsService.getFormsAnalytics(tenantB.id, {});
+      const hasFormA = formsB.forms.some((f: any) => f.formId === formA.id);
+      expect(hasFormA).toBe(false);
+    });
+
+    it('fails closed when tenantId is missing or empty across all analytics operations', async () => {
       await expect(analyticsService.getOverview('', {})).rejects.toThrow();
+      await expect(analyticsService.getTrends('', {})).rejects.toThrow();
+      await expect(analyticsService.getRatings('', {})).rejects.toThrow();
+      await expect(analyticsService.getQuestionAnalytics('', formA.id, { formId: formA.id })).rejects.toThrow();
+      await expect(analyticsService.getFormsAnalytics('', {})).rejects.toThrow();
+    });
+
+    it('does not leak connection-pool tenant state across concurrent analytics transactions', async () => {
+      const [resA, resB] = await Promise.all([
+        analyticsService.getOverview(tenantA.id, {}),
+        analyticsService.getOverview(tenantB.id, {}),
+      ]);
+      expect(resA.totalResponses).toBe(1);
+      expect(resA.averageRating).toBe(5);
+      expect(resB.totalResponses).toBe(1);
+      expect(resB.averageRating).toBeNull();
     });
   });
 });
