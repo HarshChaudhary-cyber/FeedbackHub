@@ -15,6 +15,8 @@ import {
   Layers,
   Building2,
   AlertCircle,
+  BarChart3,
+  Inbox,
 } from 'lucide-react';
 import {
   Button,
@@ -203,6 +205,26 @@ export const FormsListPage: React.FC = () => {
                   </option>
                 ))}
               </select>
+
+              <Button
+                variant="outline"
+                size="sm"
+                className="gap-1.5"
+                onClick={() => navigate('/dashboard/analytics')}
+              >
+                <BarChart3 className="w-4 h-4 text-brand-primary" />
+                <span>Analytics</span>
+              </Button>
+
+              <Button
+                variant="outline"
+                size="sm"
+                className="gap-1.5"
+                onClick={() => navigate('/dashboard/responses')}
+              >
+                <Inbox className="w-4 h-4 text-brand-primary" />
+                <span>Responses</span>
+              </Button>
 
               <Button
                 size="sm"
@@ -404,6 +426,24 @@ export const FormsListPage: React.FC = () => {
                     >
                       <Eye className="w-3.5 h-3.5 text-slate-500" />
                       <span>Preview</span>
+                    </Button>
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      onClick={() => navigate(`/dashboard/analytics?formId=${form.id}`)}
+                      className="text-xs font-semibold gap-1.5 h-8 text-slate-700"
+                    >
+                      <BarChart3 className="w-3.5 h-3.5 text-violet-600" />
+                      <span>Analytics</span>
+                    </Button>
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      onClick={() => navigate(`/dashboard/responses?formId=${form.id}`)}
+                      className="text-xs font-semibold gap-1.5 h-8 text-slate-700"
+                    >
+                      <Inbox className="w-3.5 h-3.5 text-violet-600" />
+                      <span>Responses</span>
                     </Button>
                   </div>
 

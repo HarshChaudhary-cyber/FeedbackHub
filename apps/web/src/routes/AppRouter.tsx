@@ -23,6 +23,9 @@ import { FormsListPage } from '../pages/FormsListPage';
 import { FormBuilderPage } from '../pages/FormBuilderPage';
 import { FormPreviewPage } from '../pages/FormPreviewPage';
 import { PublicFormPage } from '../pages/PublicFormPage';
+import { AnalyticsDashboardPage } from '../pages/AnalyticsDashboardPage';
+import { ResponsesExplorerPage } from '../pages/ResponsesExplorerPage';
+import { ResponseDetailPage } from '../pages/ResponseDetailPage';
 import { NotFoundPage } from '../pages/NotFoundPage';
 
 export const AppRouter: React.FC = () => {
@@ -71,6 +74,30 @@ export const AppRouter: React.FC = () => {
             element={
               <ProtectedRoute>
                 <FormPreviewPage />
+              </ProtectedRoute>
+            }
+          />
+          <Route
+            path="/dashboard/analytics"
+            element={
+              <ProtectedRoute>
+                <AnalyticsDashboardPage />
+              </ProtectedRoute>
+            }
+          />
+          <Route
+            path="/dashboard/responses"
+            element={
+              <ProtectedRoute>
+                <ResponsesExplorerPage />
+              </ProtectedRoute>
+            }
+          />
+          <Route
+            path="/dashboard/responses/:id"
+            element={
+              <ProtectedRoute>
+                <ResponseDetailPage />
               </ProtectedRoute>
             }
           />
