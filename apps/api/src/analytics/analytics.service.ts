@@ -14,10 +14,16 @@ import {
   analyticsRatingsQuerySchema,
   analyticsQuestionsQuerySchema,
   analyticsFormsQuerySchema,
+  analyticsFormsExportQuerySchema,
   isValidIsoCalendarDate,
   MAX_QUESTION_ANALYTICS_RANGE_DAYS,
   MAX_QUESTION_ANALYTICS_RANGE_MS,
 } from '@feedbackhub/validation';
+import {
+  CSV_UTF8_BOM,
+  formatCsvRow,
+  sanitizeExportFilename,
+} from '../common/csv.util';
 import type {
   AnalyticsOverviewResponse,
   AnalyticsTrendsResponse,
@@ -2934,5 +2940,93 @@ export class AnalyticsService {
         },
       };
     });
+  }
+
+  /**
+   * 6. GET /analytics/forms/export
+   * Generates a formula-safe UTF-8 BOM CSV summary of tenant forms in bounded pages.
+   */
+  async buildFormsAnalyticsCsv(
+    companyId: string,
+    query: Omit<AnalyticsFormsQueryDto, 'page' | 'limit'>,
+    callbacks: {
+      onHeadersReady?: (filename: string) => void;
+      onChunk: (chunk: string) => void;
+    }
+  ): Promise<{ filename: string; rowCount: number }> {
+    const parsed = analyticsFormsExportQuerySchema.safeParse(query);
+    if (!parsed.success) {
+      throw new BadRequestException(
+        parsed.error.errors.map((e) => e.message).join(', ')
+      );
+    }
+
+    const firstPage = await this.getFormsAnalytics(companyId, {
+      ...parsed.data,
+      page: 1,
+      limit: 100,
+    });
+
+    const filename = sanitizeExportFilename('feedback-forms-analytics');
+    callbacks.onHeadersReady?.(filename);
+    callbacks.onChunk(CSV_UTF8_BOM);
+    callbacks.onChunk(
+      formatCsvRow([
+        'Form ID',
+        'Title',
+        'Slug',
+        'Status',
+        'Audience',
+        'Anonymity Mode',
+        'Response Count',
+        'Average Rating',
+        'Rating Scale Breakdown',
+        'Latest Response At',
+        'Published At',
+        'Created At',
+      ])
+    );
+
+    const emitForms = (items: FormAnalyticsSummary[]) => {
+      for (const f of items) {
+        const scalesSummary = (f.ratingScales || [])
+          .map(
+            (s) =>
+              `${s.minRating}-${s.maxRating}: avg ${s.averageRating} (${s.count})`
+          )
+          .join(' | ');
+        callbacks.onChunk(
+          formatCsvRow([
+            f.formId,
+            f.title,
+            f.slug,
+            f.status,
+            f.audienceType,
+            f.anonymityMode,
+            f.responseCount,
+            f.averageRating ?? '',
+            scalesSummary,
+            f.latestResponseAt ?? '',
+            f.publishedAt ?? '',
+            f.createdAt,
+          ])
+        );
+      }
+    };
+
+    emitForms(firstPage.forms);
+    let rowCount = firstPage.forms.length;
+
+    for (let page = 2; page <= firstPage.pagination.totalPages; page++) {
+      const next = await this.getFormsAnalytics(companyId, {
+        ...parsed.data,
+        page,
+        limit: 100,
+      });
+      emitForms(next.forms);
+      rowCount += next.forms.length;
+    }
+
+    return { filename, rowCount };
   }
 }

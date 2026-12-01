@@ -811,5 +811,36 @@ describe.skipIf(!hasRealPostgres)('PostgreSQL Row-Level Security (RLS) Integrati
       expect(choiceItem.totalAnswers).toBe(1); // Only r2 (v2)
       expect(choiceItem.choiceMetrics.options.find((o: any) => o.value === 'deleted_v1_opt')).toBeUndefined();
     });
+
+    it('isolates Response Explorer listing, detail lookup, and CSV export strictly per tenant via RLS', async () => {
+      const { ResponsesService } = await import('../../responses/responses.service');
+      const { PrismaService } = await import('../../prisma/prisma.service');
+      const apiPrisma = new PrismaService();
+      (apiPrisma as any).isInMemory = false;
+      const responsesService = new ResponsesService(apiPrisma);
+
+      const listA = await responsesService.listResponses(tenantA.id, { page: 1, limit: 20 });
+      const listB = await responsesService.listResponses(tenantB.id, { page: 1, limit: 20 });
+
+      expect(listA.pagination.totalItems).toBeGreaterThan(0);
+      expect(listA.responses.every((r: any) => r.submissionToken)).toBe(true);
+
+      const firstA = listA.responses[0];
+      if (firstA) {
+        // Cross-tenant detail lookup must be rejected even if ID is known
+        await expect(
+          responsesService.getResponseDetail(tenantB.id, firstA.id)
+        ).rejects.toThrow();
+
+        const chunksB: string[] = [];
+        const exportB = await responsesService.buildResponsesCsv(
+          tenantB.id,
+          {},
+          { onChunk: (c) => chunksB.push(c) }
+        );
+        expect(exportB.rowCount).toBe(listB.pagination.totalItems);
+        expect(chunksB.join('')).not.toContain(firstA.id);
+      }
+    });
   });
 });

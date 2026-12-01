@@ -423,3 +423,37 @@ When running against a live PostgreSQL database, `AnalyticsService` delegates ag
 3. **Question-Level SQL Aggregation**: `GET /analytics/questions` deduplicates answer rows per `(questionId, responseId)` via `DISTINCT ON` ordered deterministically by `(createdAt ASC, id ASC)`, aggregates text lengths, verified rating distributions, single-choice options, safely flattened multiple-choice JSONB arrays (`GROUPING SETS` with `jsonb_typeof` guards), and yes/no counts in PostgreSQL without materializing individual `FeedbackAnswer` rows in Node.js.
 4. **Forms Directory Sorting**: Paginated form listings with computed metrics (`responseCount`, `latestResponseAt`) are queried and ordered via SQL `ORDER BY ... LIMIT ... OFFSET`, ensuring bounded memory usage even for tenants with hundreds of thousands of feedback responses.
 5. **Transparent In-Memory Fallback**: When PostgreSQL is unavailable (such as in lightweight unit and component test environments), an in-memory aggregation fallback runs identical logic against the tenant store, ensuring complete test coverage without requiring live database containers.
+
+---
+
+## 6. Response Explorer & CSV Export Endpoints (Phase 7.3 & 7.4)
+
+Protected by the same multi-tenant security stack (`AuthGuard`, `TenantResolutionGuard`, `TenantMembershipGuard`, `TenantRoleGuard`) requiring `OWNER`, `ADMIN`, or `MANAGER` roles inside `withTenantContext`.
+
+### `GET /api/v1/responses` (Alias: `GET /api/v1/tenant/responses`)
+Returns paginated, filtered tenant feedback responses with strict anonymous identity stripping (`respondentName: null`, `respondentEmail: null` when `isAnonymous === true`, and `ipHash` / `respondentUserId` never projected).
+
+#### Query Parameters
+- `page` *(optional, integer, default `1`)*
+- `limit` *(optional, integer, `1`–`100`, default `20`)*
+- `formId` *(optional, UUID)* — verified to belong to active tenant (`404 Not Found` otherwise)
+- `status` *(optional, enum)* — `'NEW' | 'IN_REVIEW' | 'IN_PROGRESS' | 'RESOLVED' | 'ARCHIVED'`
+- `isAnonymous` *(optional, boolean string `'true'` / `'false'`)*
+- `search` *(optional, max 100 chars)* — searches submission tokens, form titles, answer text/choice labels, and non-anonymous respondent fields (never matches hidden PII on anonymous submissions)
+- `startDate` / `endDate` *(optional, ISO-8601 date)*
+- `sortBy` *(optional, `'submittedAt' | 'status'`, default `'submittedAt'`)*
+- `sortOrder` *(optional, `'asc' | 'desc'`, default `'desc'`)*
+
+### `GET /api/v1/responses/:id` (Alias: `GET /api/v1/tenant/responses/:id`)
+Returns full response metadata and ordered question answers preserving historical snapshots (`questionTitle`, `questionType`, `questionVersion`, `selectedOptions`, `validationRules`) with strict anonymous respondent masking. Cross-tenant or unknown IDs return `404 Not Found`.
+
+### `GET /api/v1/responses/export` (Alias: `GET /api/v1/tenant/responses/export`)
+Streams a UTF-8 BOM (`\uFEFF`) RFC 4180 CSV download (`Content-Type: text/csv; charset=utf-8`) processed in bounded database batches of `200` rows inside `withTenantContext`.
+- Applies the exact active explorer/dashboard filters (`formId`, `status`, `isAnonymous`, `search`, `startDate`, `endDate`, `sortBy`, `sortOrder`).
+- When `formId` is provided, emits one column per form question ordered by `orderIndex`.
+- Neutralizes spreadsheet formula injection (`=`, `+`, `-`, `@`, `\t`, `\r`, including after leading whitespace) by prefixing `'`.
+- Strips anonymous respondent PII identically to the UI endpoints.
+
+### `GET /api/v1/analytics/forms/export` (Alias: `GET /api/v1/tenant/analytics/forms/export`)
+Streams a UTF-8 BOM formula-safe CSV of filtered Form Analytics summaries (`sortBy`, `sortOrder`, `status`, `search`, `startDate`, `endDate`) using bounded pages inside `withTenantContext`.
+

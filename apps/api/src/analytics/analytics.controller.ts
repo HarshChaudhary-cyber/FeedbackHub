@@ -2,6 +2,7 @@ import {
   Controller,
   Get,
   Query,
+  Res,
   UseGuards,
   Optional,
 } from '@nestjs/common';
@@ -10,8 +11,10 @@ import {
   ApiOperation,
   ApiResponse,
   ApiCookieAuth,
+  ApiProduces,
   ApiQuery,
 } from '@nestjs/swagger';
+import type { Response as ExpressResponse } from 'express';
 import { AuthGuard } from '../auth/auth.guard';
 import { TenantResolutionGuard } from '../tenant/guards/tenant-resolution.guard';
 import { TenantMembershipGuard } from '../tenant/guards/tenant-membership.guard';
@@ -119,5 +122,32 @@ export class AnalyticsController {
     @Query() query: AnalyticsFormsQueryDto
   ): Promise<AnalyticsFormsResponse> {
     return this.analyticsService.getFormsAnalytics(companyId, query);
+  }
+
+  @Get('forms/export')
+  @ApiOperation({
+    summary: 'Export filtered form performance analytics as a formula-safe UTF-8 CSV file',
+  })
+  @ApiProduces('text/csv')
+  @ApiResponse({ status: 200, description: 'CSV export stream returned' })
+  @ApiResponse({ status: 400, description: 'Invalid export query parameters' })
+  async exportFormsAnalytics(
+    @CurrentTenant('companyId') companyId: string,
+    @Query() query: AnalyticsFormsQueryDto,
+    @Res() res: ExpressResponse
+  ): Promise<void> {
+    await this.analyticsService.buildFormsAnalyticsCsv(companyId, query, {
+      onHeadersReady: (filename) => {
+        res.status(200);
+        res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+        res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+        res.setHeader('Cache-Control', 'no-store');
+        res.setHeader('X-Content-Type-Options', 'nosniff');
+      },
+      onChunk: (chunk) => {
+        res.write(chunk);
+      },
+    });
+    res.end();
   }
 }

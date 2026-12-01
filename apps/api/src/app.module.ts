@@ -7,6 +7,7 @@ import { CompaniesModule } from './companies/companies.module';
 import { TenantModule } from './tenant/tenant.module';
 import { FormsModule } from './forms/forms.module';
 import { AnalyticsModule } from './analytics/analytics.module';
+import { ResponsesModule } from './responses/responses.module';
 
 @Module({
   imports: [
@@ -17,6 +18,7 @@ import { AnalyticsModule } from './analytics/analytics.module';
     TenantModule,
     FormsModule,
     AnalyticsModule,
+    ResponsesModule,
     HealthModule,
   ],
 })

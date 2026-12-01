@@ -69,6 +69,11 @@ describe('AnalyticsController', () => {
           limit: 10,
         },
       } as AnalyticsFormsResponse),
+      buildFormsAnalyticsCsv: vi.fn().mockImplementation(async (_cid, _q, callbacks) => {
+        callbacks.onHeadersReady?.('feedback-forms-analytics-2026-01-31.csv');
+        callbacks.onChunk('Form ID,Title\r\n');
+        return { filename: 'feedback-forms-analytics-2026-01-31.csv', rowCount: 0 };
+      }),
     } as unknown as AnalyticsService;
 
     controller = new AnalyticsController(service);
@@ -110,6 +115,22 @@ describe('AnalyticsController', () => {
       const res = await controller.getForms(companyId, query);
       expect(service.getFormsAnalytics).toHaveBeenCalledWith(companyId, query);
       expect(res.pagination.currentPage).toBe(1);
+    });
+
+    it('delegates exportFormsAnalytics and streams CSV headers', async () => {
+      const headers: Record<string, string> = {};
+      const chunks: string[] = [];
+      let status = 0;
+      const mockRes = {
+        status: vi.fn((c: number) => { status = c; }),
+        setHeader: vi.fn((k: string, v: string) => { headers[k] = v; }),
+        write: vi.fn((chunk: string) => { chunks.push(chunk); return true; }),
+        end: vi.fn(),
+      } as unknown as Parameters<AnalyticsController['exportFormsAnalytics']>[2];
+      await controller.exportFormsAnalytics(companyId, { status: 'PUBLISHED' }, mockRes);
+      expect(status).toBe(200);
+      expect(headers['Content-Type']).toBe('text/csv; charset=utf-8');
+      expect(chunks.join('')).toContain('Form ID,Title');
     });
   });
 
