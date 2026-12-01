@@ -214,19 +214,32 @@ export class AnalyticsService {
     question?: { validationRules?: any };
   }): ResolvedRatingScale {
     const snapshot = ans.validationRulesSnapshot;
-    if (snapshot && typeof snapshot === 'object') {
+    if (snapshot && typeof snapshot === 'object' && !Array.isArray(snapshot)) {
+      const hasMin = snapshot.minRating !== undefined && snapshot.minRating !== null;
       const min =
-        typeof snapshot.minRating === 'number' && Number.isFinite(snapshot.minRating)
+        typeof snapshot.minRating === 'number' &&
+        Number.isFinite(snapshot.minRating) &&
+        Number.isInteger(snapshot.minRating) &&
+        Math.abs(snapshot.minRating) <= 10000
           ? snapshot.minRating
           : undefined;
       const max =
-        typeof snapshot.maxRating === 'number' && Number.isFinite(snapshot.maxRating)
+        typeof snapshot.maxRating === 'number' &&
+        Number.isFinite(snapshot.maxRating) &&
+        Number.isInteger(snapshot.maxRating) &&
+        Math.abs(snapshot.maxRating) <= 10000
           ? snapshot.maxRating
           : undefined;
+
+      // Reject malformed non-numeric minRating instead of silently falling back to default min 1
+      if (hasMin && min === undefined) {
+        return { verified: false, minRating: 0, maxRating: 0 };
+      }
+
       if (min !== undefined && max !== undefined && min < max) {
         return { verified: true, minRating: min, maxRating: max };
       }
-      if (max !== undefined && min === undefined && max > 1) {
+      if (max !== undefined && !hasMin && max > 1) {
         return { verified: true, minRating: 1, maxRating: max };
       }
     }
@@ -1372,12 +1385,12 @@ export class AnalyticsService {
           ? { titlesByQuestion: new Map(), versionsByQuestion: new Map() }
           : !this.prisma.isInMemory
             ? await this.aggregateQuestionMetricsInPostgres(
-                tx,
-                companyId,
-                targetFormId,
-                effectiveStart,
-                effectiveEnd
-              )
+              tx,
+              companyId,
+              targetFormId,
+              effectiveStart,
+              effectiveEnd
+            )
             : await this.aggregateQuestionMetricsInMemory(tx, responseWhere, questions);
 
       const questionAnalyticsList: QuestionAnalyticsItem[] = questions.map((q) =>
@@ -1611,70 +1624,134 @@ export class AnalyticsService {
             AND r."submittedAt" <= ${effectiveEnd}
           ORDER BY a."questionId", a."responseId", a."createdAt" ASC, a."id" ASC
         ),
-        rating_extracted AS (
+        rating_json_checked AS (
           SELECT
             d."questionId",
             d."questionVersionSnapshot",
             d."histType",
             d."numberValue",
             CASE
-              WHEN d."validationRulesSnapshot" IS NOT NULL
-                   AND jsonb_typeof(d."validationRulesSnapshot") = 'object'
-                   AND jsonb_typeof(d."validationRulesSnapshot"->'maxRating') = 'number'
-                   AND jsonb_typeof(d."validationRulesSnapshot"->'minRating') = 'number'
-                   AND ABS((d."validationRulesSnapshot"->>'minRating')::numeric) <= 10000
-                   AND ABS((d."validationRulesSnapshot"->>'maxRating')::numeric) <= 10000
-                   AND (d."validationRulesSnapshot"->>'minRating')::numeric < (d."validationRulesSnapshot"->>'maxRating')::numeric
-                THEN ((d."validationRulesSnapshot"->>'minRating')::numeric)::int
-              WHEN d."validationRulesSnapshot" IS NOT NULL
-                   AND jsonb_typeof(d."validationRulesSnapshot") = 'object'
-                   AND jsonb_typeof(d."validationRulesSnapshot"->'maxRating') = 'number'
-                   AND (d."validationRulesSnapshot"->'minRating' IS NULL OR jsonb_typeof(d."validationRulesSnapshot"->'minRating') = 'null')
-                   AND ABS((d."validationRulesSnapshot"->>'maxRating')::numeric) <= 10000
-                   AND (d."validationRulesSnapshot"->>'maxRating')::numeric > 1
-                THEN 1
+              WHEN jsonb_typeof(d."validationRulesSnapshot") = 'object' THEN
+                CASE
+                  WHEN jsonb_typeof(d."validationRulesSnapshot"->'maxRating') = 'number'
+                    THEN (d."validationRulesSnapshot"->>'maxRating')::numeric
+                  ELSE NULL
+                END
+              ELSE NULL
+            END AS "maxNum",
+            CASE
+              WHEN jsonb_typeof(d."validationRulesSnapshot") = 'object' THEN
+                CASE
+                  WHEN jsonb_typeof(d."validationRulesSnapshot"->'minRating') = 'number'
+                    THEN (d."validationRulesSnapshot"->>'minRating')::numeric
+                  ELSE NULL
+                END
+              ELSE NULL
+            END AS "minNum",
+            CASE
+              WHEN jsonb_typeof(d."validationRulesSnapshot") = 'object' THEN
+                CASE
+                  WHEN d."validationRulesSnapshot"->'minRating' IS NULL THEN true
+                  WHEN jsonb_typeof(d."validationRulesSnapshot"->'minRating') = 'null' THEN true
+                  ELSE false
+                END
+              ELSE false
+            END AS "isMinOmitted"
+          FROM deduped_answers d
+          WHERE d."histType" IN ('RATING', 'CSAT', 'NPS', 'LIKERT_SCALE')
+        ),
+        rating_bounds_checked AS (
+          SELECT
+            c."questionId",
+            c."questionVersionSnapshot",
+            c."histType",
+            c."numberValue",
+            CASE
+              WHEN c."maxNum" IS NOT NULL THEN
+                CASE
+                  WHEN ABS(c."maxNum") <= 10000 AND TRUNC(c."maxNum") = c."maxNum" THEN
+                    CASE
+                      WHEN c."minNum" IS NOT NULL THEN
+                        CASE
+                          WHEN ABS(c."minNum") <= 10000
+                               AND TRUNC(c."minNum") = c."minNum"
+                               AND c."minNum" < c."maxNum"
+                            THEN c."minNum"::int
+                          ELSE NULL
+                        END
+                      WHEN c."isMinOmitted" THEN
+                        CASE
+                          WHEN c."maxNum" > 1 THEN 1
+                          ELSE NULL
+                        END
+                      ELSE NULL
+                    END
+                  ELSE NULL
+                END
               ELSE NULL
             END AS "minRating",
             CASE
-              WHEN d."validationRulesSnapshot" IS NOT NULL
-                   AND jsonb_typeof(d."validationRulesSnapshot") = 'object'
-                   AND jsonb_typeof(d."validationRulesSnapshot"->'maxRating') = 'number'
-                   AND ABS((d."validationRulesSnapshot"->>'maxRating')::numeric) <= 10000
-                   AND (
-                     (jsonb_typeof(d."validationRulesSnapshot"->'minRating') = 'number'
-                      AND ABS((d."validationRulesSnapshot"->>'minRating')::numeric) <= 10000
-                      AND (d."validationRulesSnapshot"->>'minRating')::numeric < (d."validationRulesSnapshot"->>'maxRating')::numeric)
-                     OR
-                     ((d."validationRulesSnapshot"->'minRating' IS NULL OR jsonb_typeof(d."validationRulesSnapshot"->'minRating') = 'null')
-                      AND (d."validationRulesSnapshot"->>'maxRating')::numeric > 1)
-                   )
-                THEN ((d."validationRulesSnapshot"->>'maxRating')::numeric)::int
+              WHEN c."maxNum" IS NOT NULL THEN
+                CASE
+                  WHEN ABS(c."maxNum") <= 10000 AND TRUNC(c."maxNum") = c."maxNum" THEN
+                    CASE
+                      WHEN c."minNum" IS NOT NULL THEN
+                        CASE
+                          WHEN ABS(c."minNum") <= 10000
+                               AND TRUNC(c."minNum") = c."minNum"
+                               AND c."minNum" < c."maxNum"
+                            THEN c."maxNum"::int
+                          ELSE NULL
+                        END
+                      WHEN c."isMinOmitted" THEN
+                        CASE
+                          WHEN c."maxNum" > 1 THEN c."maxNum"::int
+                          ELSE NULL
+                        END
+                      ELSE NULL
+                    END
+                  ELSE NULL
+                END
               ELSE NULL
             END AS "maxRating"
-          FROM deduped_answers d
-          WHERE d."histType" IN ('RATING', 'CSAT', 'NPS', 'LIKERT_SCALE')
+          FROM rating_json_checked c
+        ),
+        rating_valid_values AS (
+          SELECT
+            b."questionId",
+            b."questionVersionSnapshot",
+            b."histType",
+            b."minRating",
+            b."maxRating",
+            CASE
+              WHEN b."minRating" IS NOT NULL AND b."maxRating" IS NOT NULL AND b."numberValue" IS NOT NULL THEN
+                CASE
+                  WHEN b."numberValue"::text NOT IN ('NaN', 'Infinity', '-Infinity') THEN
+                    CASE
+                      WHEN b."numberValue" >= b."minRating" AND b."numberValue" <= b."maxRating" THEN
+                        CASE
+                          WHEN ABS(b."numberValue" - ROUND(b."numberValue")) < 0.001 THEN b."numberValue"
+                          ELSE NULL
+                        END
+                      ELSE NULL
+                    END
+                  ELSE NULL
+                END
+              ELSE NULL
+            END AS "validNumber"
+          FROM rating_bounds_checked b
         )
         SELECT
-          r."questionId",
-          r."questionVersionSnapshot",
-          r."histType",
-          r."minRating",
-          r."maxRating",
-          ROUND(r."numberValue")::int AS score,
+          v."questionId",
+          v."questionVersionSnapshot",
+          v."histType",
+          v."minRating",
+          v."maxRating",
+          ROUND(v."validNumber")::int AS score,
           COUNT(*)::int AS count,
-          SUM(r."numberValue")::float AS sum
-        FROM rating_extracted r
-        WHERE r."minRating" IS NOT NULL
-          AND r."maxRating" IS NOT NULL
-          AND CASE
-            WHEN r."numberValue" IS NOT NULL
-                 AND r."numberValue"::text NOT IN ('NaN', 'Infinity', '-Infinity')
-                 AND r."numberValue" >= r."minRating"
-                 AND r."numberValue" <= r."maxRating"
-                 AND ABS(r."numberValue" - ROUND(r."numberValue")) < 0.001
-            THEN true
-            ELSE false
-          END
+          SUM(v."validNumber")::float AS sum
+        FROM rating_valid_values v
+        WHERE v."validNumber" IS NOT NULL
         GROUP BY 1, 2, 3, 4, 5, 6
         ORDER BY 1, 2 ASC NULLS LAST, 3, 4, 5, 6
       `;
@@ -1781,67 +1858,81 @@ export class AnalyticsService {
             AND r."submittedAt" <= ${effectiveEnd}
           ORDER BY a."questionId", a."responseId", a."createdAt" ASC, a."id" ASC
         ),
-        mc_json_elements AS (
+        mc_safe_arrays AS (
           SELECT
             d."questionId",
             d."questionVersionSnapshot",
             d."histType",
             d."responseId",
+            d."textValue",
+            CASE
+              WHEN jsonb_typeof(d."selectedOptions") = 'array' THEN
+                CASE
+                  WHEN jsonb_array_length(d."selectedOptions") > 0 THEN d."selectedOptions"
+                  ELSE NULL
+                END
+              ELSE NULL
+            END AS "safeSelectedOptions",
+            CASE
+              WHEN jsonb_typeof(d."jsonValue") = 'array' THEN
+                CASE
+                  WHEN jsonb_array_length(d."jsonValue") > 0 THEN d."jsonValue"
+                  ELSE NULL
+                END
+              ELSE NULL
+            END AS "safeJsonValue"
+          FROM deduped_answers d
+          WHERE d."histType" = 'MULTIPLE_CHOICE'
+        ),
+        mc_json_elements AS (
+          SELECT
+            s."questionId",
+            s."questionVersionSnapshot",
+            s."histType",
+            s."responseId",
             e.ord,
             CASE
               WHEN jsonb_typeof(e.elem) = 'string'
                 THEN NULLIF(BTRIM(e.elem #>> '{}', E' \t\r\n'), '')
-              WHEN jsonb_typeof(e.elem) = 'object' AND jsonb_typeof(e.elem->'value') = 'string'
-                THEN NULLIF(BTRIM(e.elem->>'value', E' \t\r\n'), '')
+              WHEN jsonb_typeof(e.elem) = 'object' THEN
+                CASE
+                  WHEN jsonb_typeof(e.elem->'value') = 'string'
+                    THEN NULLIF(BTRIM(e.elem->>'value', E' \t\r\n'), '')
+                  ELSE NULL
+                END
               ELSE NULL
             END AS "optionValue",
             CASE
               WHEN jsonb_typeof(e.elem) = 'string'
                 THEN NULLIF(BTRIM(e.elem #>> '{}', E' \t\r\n'), '')
-              WHEN jsonb_typeof(e.elem) = 'object' AND jsonb_typeof(e.elem->'label') = 'string'
-                THEN NULLIF(BTRIM(e.elem->>'label', E' \t\r\n'), '')
+              WHEN jsonb_typeof(e.elem) = 'object' THEN
+                CASE
+                  WHEN jsonb_typeof(e.elem->'label') = 'string'
+                    THEN NULLIF(BTRIM(e.elem->>'label', E' \t\r\n'), '')
+                  ELSE NULL
+                END
               ELSE NULL
             END AS "optionLabel"
-          FROM deduped_answers d
+          FROM mc_safe_arrays s
           CROSS JOIN LATERAL jsonb_array_elements(
-            CASE
-              WHEN d."selectedOptions" IS NOT NULL
-                   AND jsonb_typeof(d."selectedOptions") = 'array'
-                   AND jsonb_array_length(d."selectedOptions") > 0
-                THEN d."selectedOptions"
-              WHEN d."jsonValue" IS NOT NULL
-                   AND jsonb_typeof(d."jsonValue") = 'array'
-                   AND jsonb_array_length(d."jsonValue") > 0
-                THEN d."jsonValue"
-              ELSE '[]'::jsonb
-            END
+            COALESCE(s."safeSelectedOptions", s."safeJsonValue", '[]'::jsonb)
           ) WITH ORDINALITY AS e(elem, ord)
-          WHERE d."histType" = 'MULTIPLE_CHOICE'
         ),
         mc_text_elements AS (
           SELECT
-            d."questionId",
-            d."questionVersionSnapshot",
-            d."histType",
-            d."responseId",
+            s."questionId",
+            s."questionVersionSnapshot",
+            s."histType",
+            s."responseId",
             t.ord,
             NULLIF(BTRIM(t.part, E' \t\r\n'), '') AS "optionValue",
             NULLIF(BTRIM(t.part, E' \t\r\n'), '') AS "optionLabel"
-          FROM deduped_answers d
-          CROSS JOIN LATERAL unnest(string_to_array(d."textValue", ',')) WITH ORDINALITY AS t(part, ord)
-          WHERE d."histType" = 'MULTIPLE_CHOICE'
-            AND NOT (
-              d."selectedOptions" IS NOT NULL
-              AND jsonb_typeof(d."selectedOptions") = 'array'
-              AND jsonb_array_length(d."selectedOptions") > 0
-            )
-            AND NOT (
-              d."jsonValue" IS NOT NULL
-              AND jsonb_typeof(d."jsonValue") = 'array'
-              AND jsonb_array_length(d."jsonValue") > 0
-            )
-            AND d."textValue" IS NOT NULL
-            AND BTRIM(d."textValue", E' \t\r\n') <> ''
+          FROM mc_safe_arrays s
+          CROSS JOIN LATERAL unnest(string_to_array(s."textValue", ',')) WITH ORDINALITY AS t(part, ord)
+          WHERE s."safeSelectedOptions" IS NULL
+            AND s."safeJsonValue" IS NULL
+            AND s."textValue" IS NOT NULL
+            AND BTRIM(s."textValue", E' \t\r\n') <> ''
         ),
         mc_deduped_per_respondent AS (
           SELECT DISTINCT ON ("questionId", "responseId", "optionValue")
@@ -2267,8 +2358,18 @@ export class AnalyticsService {
       return vItem;
     });
 
-    // 2. Build top-level summary strictly isolated to answers matching current q.questionType
-    const currentTypeBuckets = versionBuckets.filter((b) => b.questionType === q.questionType);
+    // 2. Build top-level summary strictly isolated to answers matching BOTH current q.questionType AND current q.version
+    const currentVersion =
+      typeof q.version === 'number' && Number.isInteger(q.version) ? q.version : null;
+    const currentTypeBuckets =
+      currentVersion !== null
+        ? versionBuckets.filter(
+            (b) =>
+              b.questionType === q.questionType &&
+              b.version !== null &&
+              b.version === currentVersion
+          )
+        : [];
     let totalAnswers = 0;
 
     const item: QuestionAnalyticsItem = {

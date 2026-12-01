@@ -1,7 +1,7 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import crypto from 'crypto';
-import { PrismaClient } from '@feedbackhub/database';
+import { PrismaClient, Prisma } from '@feedbackhub/database';
 
 const hasRealPostgres = Boolean(process.env.DATABASE_URL_REAL);
 
@@ -606,6 +606,210 @@ describe.skipIf(!hasRealPostgres)('PostgreSQL Row-Level Security (RLS) Integrati
       expect(resA.averageRating).toBe(5);
       expect(resB.totalResponses).toBe(1);
       expect(resB.averageRating).toBeNull();
+    });
+
+    it('handles malformed JSONB arrays, non-numeric rating rules, NaN scores, and same-type version isolation in live PostgreSQL', async () => {
+      let pgForm: any;
+      let qRating: any;
+      let qMc: any;
+      let qChoice: any;
+
+      await prisma.$transaction(async (tx) => {
+        await tx.$executeRaw`SELECT set_config('app.current_tenant_id', ${tenantA.id}, true)`;
+        pgForm = await tx.feedbackForm.create({
+          data: {
+            companyId: tenantA.id,
+            title: 'Live PG Hardening Form',
+            slug: `live-pg-hardening-${Date.now()}`,
+            status: 'PUBLISHED',
+          },
+        });
+
+        qRating = await tx.formQuestion.create({
+          data: {
+            formId: pgForm.id,
+            questionType: 'RATING',
+            title: 'Versioned Rating',
+            orderIndex: 0,
+            version: 2,
+            validationRules: { minRating: 0, maxRating: 10 },
+          },
+        });
+
+        qMc = await tx.formQuestion.create({
+          data: {
+            formId: pgForm.id,
+            questionType: 'MULTIPLE_CHOICE',
+            title: 'Malformed JSONB MultiChoice',
+            orderIndex: 1,
+            version: 1,
+            options: {
+              create: [{ label: 'Valid Opt', value: 'valid_opt', orderIndex: 0 }],
+            },
+          },
+        });
+
+        qChoice = await tx.formQuestion.create({
+          data: {
+            formId: pgForm.id,
+            questionType: 'SINGLE_CHOICE',
+            title: 'Versioned Choice',
+            orderIndex: 2,
+            version: 2,
+            options: {
+              create: [{ label: 'New Opt', value: 'new_opt', orderIndex: 0 }],
+            },
+          },
+        });
+
+        // 1. Version 1 rating (1-5) + Version 2 valid rating (0-10) + malformed rating rules/scores
+        const r1 = await tx.feedbackResponse.create({
+          data: { companyId: tenantA.id, formId: pgForm.id, submissionToken: `pg_r1_${Date.now()}` },
+        });
+        await tx.feedbackAnswer.create({
+          data: {
+            responseId: r1.id,
+            questionId: qRating.id,
+            questionType: 'RATING',
+            questionVersionSnapshot: 1,
+            validationRulesSnapshot: { minRating: 1, maxRating: 5 },
+            numberValue: 4,
+          },
+        });
+        // Case 1: selectedOptions is object while jsonValue has valid array
+        await tx.feedbackAnswer.create({
+          data: {
+            responseId: r1.id,
+            questionId: qMc.id,
+            questionType: 'MULTIPLE_CHOICE',
+            questionVersionSnapshot: 1,
+            selectedOptions: { invalid: true } as any,
+            jsonValue: ['valid_opt'],
+          },
+        });
+        // Historical choice v1 with deleted option
+        await tx.feedbackAnswer.create({
+          data: {
+            responseId: r1.id,
+            questionId: qChoice.id,
+            questionType: 'SINGLE_CHOICE',
+            questionVersionSnapshot: 1,
+            selectedOptionValue: 'deleted_v1_opt',
+            selectedOptionLabel: 'Deleted V1',
+          },
+        });
+
+        const r2 = await tx.feedbackResponse.create({
+          data: { companyId: tenantA.id, formId: pgForm.id, submissionToken: `pg_r2_${Date.now()}` },
+        });
+        await tx.feedbackAnswer.create({
+          data: {
+            responseId: r2.id,
+            questionId: qRating.id,
+            questionType: 'RATING',
+            questionVersionSnapshot: 2,
+            validationRulesSnapshot: { minRating: 0, maxRating: 10 },
+            numberValue: 9,
+          },
+        });
+        // Case 2: selectedOptions is scalar string
+        await tx.feedbackAnswer.create({
+          data: {
+            responseId: r2.id,
+            questionId: qMc.id,
+            questionType: 'MULTIPLE_CHOICE',
+            questionVersionSnapshot: 1,
+            selectedOptions: 'scalar-string' as any,
+          },
+        });
+        await tx.feedbackAnswer.create({
+          data: {
+            responseId: r2.id,
+            questionId: qChoice.id,
+            questionType: 'SINGLE_CHOICE',
+            questionVersionSnapshot: 2,
+            selectedOptionValue: 'new_opt',
+            selectedOptionLabel: 'New Opt',
+          },
+        });
+
+        // Malformed rating cases (Cases 6, 7, 8) & malformed JSONB cases (Cases 3, 4, 5)
+        const r3 = await tx.feedbackResponse.create({
+          data: { companyId: tenantA.id, formId: pgForm.id, submissionToken: `pg_r3_${Date.now()}` },
+        });
+        await tx.feedbackAnswer.create({
+          data: {
+            responseId: r3.id,
+            questionId: qRating.id,
+            questionType: 'RATING',
+            questionVersionSnapshot: 2,
+            validationRulesSnapshot: { minRating: 'not-a-number', maxRating: 10 } as any,
+            numberValue: 8,
+          },
+        });
+        // Case 3: selectedOptions is JSON null; Case 5: jsonValue is object
+        await tx.feedbackAnswer.create({
+          data: {
+            responseId: r3.id,
+            questionId: qMc.id,
+            questionType: 'MULTIPLE_CHOICE',
+            questionVersionSnapshot: 1,
+            selectedOptions: Prisma.JsonNull,
+            jsonValue: { bad: 'obj' } as any,
+          },
+        });
+
+        const r4 = await tx.feedbackResponse.create({
+          data: { companyId: tenantA.id, formId: pgForm.id, submissionToken: `pg_r4_${Date.now()}` },
+        });
+        // Case 7: invalid maxRating
+        await tx.feedbackAnswer.create({
+          data: {
+            responseId: r4.id,
+            questionId: qRating.id,
+            questionType: 'RATING',
+            questionVersionSnapshot: 2,
+            validationRulesSnapshot: { minRating: 0, maxRating: 'invalid-max' } as any,
+            numberValue: 7,
+          },
+        });
+        // Case 4: selectedOptions is array containing null, numbers, invalid objects
+        await tx.feedbackAnswer.create({
+          data: {
+            responseId: r4.id,
+            questionId: qMc.id,
+            questionType: 'MULTIPLE_CHOICE',
+            questionVersionSnapshot: 1,
+            selectedOptions: [null, 42, { foo: 'bar' }] as any,
+          },
+        });
+
+        const r5 = await tx.feedbackResponse.create({
+          data: { companyId: tenantA.id, formId: pgForm.id, submissionToken: `pg_r5_${Date.now()}` },
+        });
+        // Case 8: PostgreSQL 'NaN'::float8 rating score
+        await tx.$executeRaw`
+          INSERT INTO "FeedbackAnswer" ("id", "responseId", "questionId", "questionType", "questionVersionSnapshot", "validationRulesSnapshot", "numberValue")
+          VALUES (gen_random_uuid(), ${r5.id}::uuid, ${qRating.id}::uuid, 'RATING', 2, '{"minRating":0,"maxRating":10}'::jsonb, 'NaN'::float8)
+        `;
+      });
+
+      const res = await analyticsService.getQuestionAnalytics(tenantA.id, pgForm.id, {
+        formId: pgForm.id,
+      });
+
+      const rateItem = res.questions.find((q: any) => q.questionId === qRating.id);
+      expect(rateItem.totalAnswers).toBe(1); // Only r2 (v2 valid 9)
+      expect(rateItem.ratingMetrics.averageRating).toBe(9);
+      expect(rateItem.versions).toHaveLength(2);
+
+      const mcItem = res.questions.find((q: any) => q.questionId === qMc.id);
+      expect(mcItem.totalAnswers).toBe(1); // Only r1 recovered via jsonValue fallback
+      expect(mcItem.choiceMetrics.options.find((o: any) => o.value === 'valid_opt')?.count).toBe(1);
+
+      const choiceItem = res.questions.find((q: any) => q.questionId === qChoice.id);
+      expect(choiceItem.totalAnswers).toBe(1); // Only r2 (v2)
+      expect(choiceItem.choiceMetrics.options.find((o: any) => o.value === 'deleted_v1_opt')).toBeUndefined();
     });
   });
 });
