@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
-import { BadRequestException } from '@nestjs/common';
+import { BadRequestException, NotFoundException } from '@nestjs/common';
 import { Prisma } from '@feedbackhub/database';
 import { AnalyticsService } from '../analytics.service';
 import { PrismaService } from '../../prisma/prisma.service';
@@ -1804,6 +1804,635 @@ describe('AnalyticsService', () => {
       expect(resPage1.forms[0].formId).not.toBe(resPage2.forms[0].formId);
       expect(resPage1.pagination.totalItems).toBe(2);
       expect(resPage2.pagination.totalItems).toBe(2);
+    });
+  });
+
+  describe('15. Question Analytics Coverage: All Types, Empty States, Duplicates & Malformed JSONB', () => {
+    it('supports all 9 question types and empty/unanswered question defaults cleanly', async () => {
+      const allTypesFormId = 'f0000010-1111-2222-3333-444455556666';
+      const emptyFormId = 'f0000011-1111-2222-3333-444455556666';
+
+      await prisma.feedbackForm.create({
+        data: {
+          id: emptyFormId,
+          companyId: tenantA,
+          title: 'Empty Form',
+          slug: 'empty-form-analytics',
+          status: 'PUBLISHED',
+        },
+      });
+
+      const emptyRes = await service.getQuestionAnalytics(tenantA, emptyFormId, { formId: emptyFormId });
+      expect(emptyRes.questions).toEqual([]);
+      expect(emptyRes.totalResponses).toBe(0);
+
+      const qIds = {
+        shortText: 'q0000010-1111-2222-3333-444455556661',
+        longText: 'q0000010-1111-2222-3333-444455556662',
+        rating: 'q0000010-1111-2222-3333-444455556663',
+        csat: 'q0000010-1111-2222-3333-444455556664',
+        nps: 'q0000010-1111-2222-3333-444455556665',
+        likert: 'q0000010-1111-2222-3333-444455556666',
+        single: 'q0000010-1111-2222-3333-444455556667',
+        multi: 'q0000010-1111-2222-3333-444455556668',
+        yesNo: 'q0000010-1111-2222-3333-444455556669',
+        unanswered: 'q0000010-1111-2222-3333-444455556670',
+      };
+
+      await prisma.feedbackForm.create({
+        data: {
+          id: allTypesFormId,
+          companyId: tenantA,
+          title: 'All Types Survey',
+          slug: 'all-types-survey',
+          status: 'PUBLISHED',
+          questions: {
+            create: [
+              { id: qIds.shortText, questionType: 'SHORT_TEXT', title: 'Short', orderIndex: 0 },
+              { id: qIds.longText, questionType: 'LONG_TEXT', title: 'Long', orderIndex: 1 },
+              { id: qIds.rating, questionType: 'RATING', title: 'Rating', orderIndex: 2, validationRules: { minRating: 1, maxRating: 5 } },
+              { id: qIds.csat, questionType: 'CSAT', title: 'CSAT', orderIndex: 3, validationRules: { minRating: 1, maxRating: 5 } },
+              { id: qIds.nps, questionType: 'NPS', title: 'NPS', orderIndex: 4, validationRules: { minRating: 0, maxRating: 10 } },
+              { id: qIds.likert, questionType: 'LIKERT_SCALE', title: 'Likert', orderIndex: 5, validationRules: { minRating: 1, maxRating: 5 } },
+              {
+                id: qIds.single,
+                questionType: 'SINGLE_CHOICE',
+                title: 'Single',
+                orderIndex: 6,
+                options: { create: [{ label: 'Opt A', value: 'opt_a', orderIndex: 0 }] },
+              },
+              {
+                id: qIds.multi,
+                questionType: 'MULTIPLE_CHOICE',
+                title: 'Multi',
+                orderIndex: 7,
+                options: { create: [{ label: 'M1', value: 'm1', orderIndex: 0 }, { label: 'M2', value: 'm2', orderIndex: 1 }] },
+              },
+              { id: qIds.yesNo, questionType: 'YES_NO', title: 'YesNo', orderIndex: 8 },
+              { id: qIds.unanswered, questionType: 'NPS', title: 'Unanswered NPS', orderIndex: 9 },
+            ],
+          },
+        },
+      });
+
+      await prisma.feedbackResponse.create({
+        data: {
+          id: 'b0000010-1111-2222-3333-444455556666',
+          companyId: tenantA,
+          formId: allTypesFormId,
+          submissionToken: 'sub_all_types_1',
+          submittedAt: new Date(),
+          answers: {
+            create: [
+              { questionId: qIds.shortText, questionType: 'SHORT_TEXT', textValue: '  hello  ' },
+              { questionId: qIds.longText, questionType: 'LONG_TEXT', textValue: 'detailed feedback text' },
+              { questionId: qIds.rating, questionType: 'RATING', validationRulesSnapshot: { minRating: 1, maxRating: 5 }, numberValue: 5 },
+              { questionId: qIds.csat, questionType: 'CSAT', validationRulesSnapshot: { minRating: 1, maxRating: 5 }, numberValue: 4 },
+              { questionId: qIds.nps, questionType: 'NPS', validationRulesSnapshot: { minRating: 0, maxRating: 10 }, numberValue: 10 },
+              { questionId: qIds.likert, questionType: 'LIKERT_SCALE', validationRulesSnapshot: { minRating: 1, maxRating: 5 }, numberValue: 3 },
+              { questionId: qIds.single, questionType: 'SINGLE_CHOICE', selectedOptionLabel: 'Opt A', selectedOptionValue: 'opt_a' },
+              {
+                questionId: qIds.multi,
+                questionType: 'MULTIPLE_CHOICE',
+                selectedOptions: [{ label: 'M1', value: 'm1' }, { label: 'M2', value: 'm2' }],
+              },
+              { questionId: qIds.yesNo, questionType: 'YES_NO', booleanValue: true },
+            ],
+          },
+        },
+      });
+
+      const res = await service.getQuestionAnalytics(tenantA, allTypesFormId, { formId: allTypesFormId });
+      expect(res.questions).toHaveLength(10);
+      expect(res.questions.find((q) => q.questionId === qIds.shortText)?.textMetrics).toEqual({
+        textAnswersCount: 1,
+        averageLength: 5,
+      });
+      expect(res.questions.find((q) => q.questionId === qIds.longText)?.textMetrics).toEqual({
+        textAnswersCount: 1,
+        averageLength: 22,
+      });
+      expect(res.questions.find((q) => q.questionId === qIds.csat)?.ratingMetrics?.averageRating).toBe(4);
+      expect(res.questions.find((q) => q.questionId === qIds.nps)?.ratingMetrics?.scale).toEqual({
+        minRating: 0,
+        maxRating: 10,
+      });
+      expect(res.questions.find((q) => q.questionId === qIds.nps)?.ratingMetrics?.averageRating).toBe(10);
+      expect(res.questions.find((q) => q.questionId === qIds.likert)?.ratingMetrics?.averageRating).toBe(3);
+      expect(res.questions.find((q) => q.questionId === qIds.unanswered)?.totalAnswers).toBe(0);
+      expect(res.questions.find((q) => q.questionId === qIds.unanswered)?.ratingMetrics?.averageRating).toBe(0);
+      expect(res.questions.find((q) => q.questionId === qIds.unanswered)?.ratingMetrics?.scale).toEqual({
+        minRating: 0,
+        maxRating: 10,
+      });
+    });
+
+    it('deduplicates duplicate rows deterministically across text, choice, multi-choice, and yes/no and handles malformed JSONB safely', async () => {
+      const formId = 'f0000012-1111-2222-3333-444455556666';
+      const qTxt = 'q0000012-1111-2222-3333-444455556661';
+      const qMc = 'q0000012-1111-2222-3333-444455556662';
+      const qYn = 'q0000012-1111-2222-3333-444455556663';
+
+      await prisma.feedbackForm.create({
+        data: {
+          id: formId,
+          companyId: tenantA,
+          title: 'Duplicates & Malformed JSONB Form',
+          slug: 'duplicates-malformed-jsonb',
+          status: 'PUBLISHED',
+          questions: {
+            create: [
+              { id: qTxt, questionType: 'SHORT_TEXT', title: 'Txt', orderIndex: 0 },
+              {
+                id: qMc,
+                questionType: 'MULTIPLE_CHOICE',
+                title: 'MC',
+                orderIndex: 1,
+                options: {
+                  create: [
+                    { label: 'Alpha', value: 'alpha', orderIndex: 0 },
+                    { label: 'Beta', value: 'beta', orderIndex: 1 },
+                  ],
+                },
+              },
+              { id: qYn, questionType: 'YES_NO', title: 'YN', orderIndex: 2 },
+            ],
+          },
+        },
+      });
+
+      // Respondent 1: duplicate answer rows + duplicate options in selectedOptions
+      await prisma.feedbackResponse.create({
+        data: {
+          id: 'b0000012-1111-2222-3333-444455556661',
+          companyId: tenantA,
+          formId,
+          submissionToken: 'sub_dup_all_1',
+          submittedAt: new Date(),
+          answers: {
+            create: [
+              { id: 'a0000012-0001-0000-0000-000000000001', questionId: qTxt, questionType: 'SHORT_TEXT', textValue: 'abcd' },
+              { id: 'a0000012-0001-0000-0000-000000000002', questionId: qTxt, questionType: 'SHORT_TEXT', textValue: 'ignored longer text duplicate' },
+              {
+                id: 'a0000012-0002-0000-0000-000000000001',
+                questionId: qMc,
+                questionType: 'MULTIPLE_CHOICE',
+                selectedOptions: [{ label: 'Alpha', value: 'alpha' }, { label: 'Alpha', value: 'alpha' }],
+              },
+              {
+                id: 'a0000012-0002-0000-0000-000000000002',
+                questionId: qMc,
+                questionType: 'MULTIPLE_CHOICE',
+                selectedOptions: [{ label: 'Beta', value: 'beta' }],
+              },
+              { id: 'a0000012-0003-0000-0000-000000000001', questionId: qYn, questionType: 'YES_NO', booleanValue: true },
+              { id: 'a0000012-0003-0000-0000-000000000002', questionId: qYn, questionType: 'YES_NO', booleanValue: false },
+            ],
+          },
+        },
+      });
+
+      // Respondent 2: malformed non-array selectedOptions (object) with valid jsonValue array fallback
+      await prisma.feedbackResponse.create({
+        data: {
+          id: 'b0000012-1111-2222-3333-444455556662',
+          companyId: tenantA,
+          formId,
+          submissionToken: 'sub_malformed_1',
+          submittedAt: new Date(),
+          answers: {
+            create: [
+              {
+                questionId: qMc,
+                questionType: 'MULTIPLE_CHOICE',
+                selectedOptions: { invalid: 'object' } as unknown as Prisma.InputJsonValue,
+                jsonValue: ['beta'],
+              },
+            ],
+          },
+        },
+      });
+
+      // Respondent 3: completely invalid selectedOptions array elements [null, 42, {}]
+      await prisma.feedbackResponse.create({
+        data: {
+          id: 'b0000012-1111-2222-3333-444455556663',
+          companyId: tenantA,
+          formId,
+          submissionToken: 'sub_malformed_2',
+          submittedAt: new Date(),
+          answers: {
+            create: [
+              {
+                questionId: qMc,
+                questionType: 'MULTIPLE_CHOICE',
+                selectedOptions: [null, 42, { label: 'MissingValue' }] as unknown as Prisma.InputJsonValue,
+              },
+            ],
+          },
+        },
+      });
+
+      const res = await service.getQuestionAnalytics(tenantA, formId, { formId });
+      const txtItem = res.questions.find((q) => q.questionId === qTxt);
+      expect(txtItem?.totalAnswers).toBe(1);
+      expect(txtItem?.textMetrics).toEqual({ textAnswersCount: 1, averageLength: 4 });
+
+      const ynItem = res.questions.find((q) => q.questionId === qYn);
+      expect(ynItem?.totalAnswers).toBe(1);
+      expect(ynItem?.yesNoMetrics).toEqual({
+        yesCount: 1,
+        noCount: 0,
+        yesPercentage: 100,
+        noPercentage: 0,
+      });
+
+      const mcItem = res.questions.find((q) => q.questionId === qMc);
+      expect(mcItem?.totalAnswers).toBe(2); // Respondent 1 + Respondent 2 (Respondent 3 has 0 valid options)
+      const alphaOpt = mcItem?.choiceMetrics?.options.find((o) => o.value === 'alpha');
+      const betaOpt = mcItem?.choiceMetrics?.options.find((o) => o.value === 'beta');
+      expect(alphaOpt?.count).toBe(1);
+      expect(alphaOpt?.percentage).toBe(50);
+      expect(betaOpt?.count).toBe(1);
+      expect(betaOpt?.percentage).toBe(50);
+    });
+
+    it('enforces cross-tenant isolation on getQuestionAnalytics', async () => {
+      await expect(
+        service.getQuestionAnalytics(tenantA, formB1Id, { formId: formB1Id })
+      ).rejects.toThrow(NotFoundException);
+    });
+  });
+
+  describe('16. Question Analytics 365-Day Maximum Date Range Validation', () => {
+    it('accepts a 365-day date range and rejects windows exceeding 365 days', async () => {
+      const valid = await service.getQuestionAnalytics(tenantA, formA1Id, {
+        formId: formA1Id,
+        startDate: '2025-01-01T00:00:00.000Z',
+        endDate: '2026-01-01T00:00:00.000Z',
+      });
+      expect(valid.formId).toBe(formA1Id);
+
+      await expect(
+        service.getQuestionAnalytics(tenantA, formA1Id, {
+          formId: formA1Id,
+          startDate: '2025-01-01',
+          endDate: '2026-01-02',
+        })
+      ).rejects.toThrow(BadRequestException);
+
+      await expect(
+        service.getQuestionAnalytics(tenantA, formA1Id, {
+          formId: formA1Id,
+          startDate: new Date(Date.now() - 366 * 24 * 60 * 60 * 1000).toISOString(),
+        })
+      ).rejects.toThrow(BadRequestException);
+
+      const endOnly = await service.getQuestionAnalytics(tenantA, formA1Id, {
+        formId: formA1Id,
+        endDate: '2026-01-31',
+      });
+      const endDiffDays =
+        (new Date(endOnly.endDate).getTime() - new Date(endOnly.startDate).getTime()) /
+        (1000 * 60 * 60 * 24);
+      expect(Math.round(endDiffDays)).toBe(30);
+    });
+  });
+
+  describe('17. PostgreSQL Question Aggregation Execution & Performance Regression', () => {
+    it('executes SQL aggregations via tx.$queryRaw inside withTenantContext and NEVER calls feedbackAnswer.findMany()', async () => {
+      const pgFormId = 'f0000020-1111-2222-3333-444455556666';
+      const qRatingShiftId = 'q0000020-1111-2222-3333-444455556661';
+      const qSingleId = 'q0000020-1111-2222-3333-444455556662';
+      const qMultiId = 'q0000020-1111-2222-3333-444455556663';
+      const qYesNoIdPg = 'q0000020-1111-2222-3333-444455556664';
+
+      const findManyAnswersSpy = vi.fn(() => {
+        throw new Error('Production PostgreSQL path must NOT call feedbackAnswer.findMany()');
+      });
+
+      const capturedSqlCalls: Array<{ sql: string; values: unknown[] }> = [];
+      const queryRawSpy = vi.fn(async (strings: TemplateStringsArray, ...values: unknown[]) => {
+        const sql = strings.join(' ? ');
+        capturedSqlCalls.push({ sql, values });
+
+        // Call 1: Version summary + text + yes/no
+        if (capturedSqlCalls.length === 1) {
+          return [
+            {
+              questionId: qRatingShiftId,
+              questionVersionSnapshot: 1,
+              histType: 'SHORT_TEXT',
+              sampleTitle: 'Legacy Text Question',
+              sampleRules: null,
+              distinctTitles: ['Legacy Text Question'],
+              textAnswersCount: 2,
+              textTotalLength: 15,
+              yesCount: 0,
+              noCount: 0,
+            },
+            {
+              questionId: qRatingShiftId,
+              questionVersionSnapshot: 2,
+              histType: 'RATING',
+              sampleTitle: 'Satisfaction Rating',
+              sampleRules: { minRating: 1, maxRating: 5 },
+              distinctTitles: ['Satisfaction Rating'],
+              textAnswersCount: 0,
+              textTotalLength: 0,
+              yesCount: 0,
+              noCount: 0,
+            },
+            {
+              questionId: qSingleId,
+              questionVersionSnapshot: 1,
+              histType: 'SINGLE_CHOICE',
+              sampleTitle: 'Theme Color',
+              sampleRules: null,
+              distinctTitles: ['Theme Color'],
+              textAnswersCount: 0,
+              textTotalLength: 0,
+              yesCount: 0,
+              noCount: 0,
+            },
+            {
+              questionId: qMultiId,
+              questionVersionSnapshot: 1,
+              histType: 'MULTIPLE_CHOICE',
+              sampleTitle: 'Features',
+              sampleRules: null,
+              distinctTitles: ['Features'],
+              textAnswersCount: 0,
+              textTotalLength: 0,
+              yesCount: 0,
+              noCount: 0,
+            },
+            {
+              questionId: qYesNoIdPg,
+              questionVersionSnapshot: 1,
+              histType: 'YES_NO',
+              sampleTitle: 'Recommend?',
+              sampleRules: null,
+              distinctTitles: ['Recommend?'],
+              textAnswersCount: 0,
+              textTotalLength: 0,
+              yesCount: 3,
+              noCount: 1,
+            },
+          ];
+        }
+
+        // Call 2: Rating rows
+        if (capturedSqlCalls.length === 2) {
+          return [
+            {
+              questionId: qRatingShiftId,
+              questionVersionSnapshot: 2,
+              histType: 'RATING',
+              minRating: 1,
+              maxRating: 5,
+              score: 5,
+              count: 2,
+              sum: 10,
+            },
+            {
+              questionId: qRatingShiftId,
+              questionVersionSnapshot: 2,
+              histType: 'RATING',
+              minRating: 1,
+              maxRating: 5,
+              score: 3,
+              count: 1,
+              sum: 3,
+            },
+          ];
+        }
+
+        // Call 3: Single-choice rows
+        if (capturedSqlCalls.length === 3) {
+          return [
+            {
+              questionId: qSingleId,
+              questionVersionSnapshot: 1,
+              histType: 'SINGLE_CHOICE',
+              optionValue: 'purple',
+              optionLabel: 'Deep Purple',
+              count: 2,
+            },
+            {
+              questionId: qSingleId,
+              questionVersionSnapshot: 1,
+              histType: 'SINGLE_CHOICE',
+              optionValue: 'purple',
+              optionLabel: 'Purple',
+              count: 1,
+            },
+          ];
+        }
+
+        // Call 4: Multiple-choice GROUPING SETS rows
+        return [
+          {
+            questionId: qMultiId,
+            questionVersionSnapshot: 1,
+            histType: 'MULTIPLE_CHOICE',
+            optionValue: null,
+            optionLabel: null,
+            count: 3,
+            distinctRespondents: 2,
+          },
+          {
+            questionId: qMultiId,
+            questionVersionSnapshot: 1,
+            histType: 'MULTIPLE_CHOICE',
+            optionValue: 'feat_a',
+            optionLabel: 'Feature A',
+            count: 2,
+            distinctRespondents: 2,
+          },
+          {
+            questionId: qMultiId,
+            questionVersionSnapshot: 1,
+            histType: 'MULTIPLE_CHOICE',
+            optionValue: 'feat_deleted',
+            optionLabel: 'Removed Feature',
+            count: 1,
+            distinctRespondents: 1,
+          },
+        ];
+      });
+
+      const mockTx = {
+        feedbackForm: {
+          findFirst: vi.fn().mockResolvedValue({
+            id: pgFormId,
+            companyId: tenantA,
+            title: 'PG Aggregated Form',
+          }),
+        },
+        formQuestion: {
+          findMany: vi.fn().mockResolvedValue([
+            {
+              id: qRatingShiftId,
+              formId: pgFormId,
+              questionType: 'RATING',
+              title: 'Satisfaction Rating',
+              isRequired: true,
+              orderIndex: 0,
+              validationRules: { minRating: 1, maxRating: 5 },
+              options: [],
+            },
+            {
+              id: qSingleId,
+              formId: pgFormId,
+              questionType: 'SINGLE_CHOICE',
+              title: 'Theme Color',
+              isRequired: false,
+              orderIndex: 1,
+              validationRules: null,
+              options: [{ id: 'o1', label: 'Purple', value: 'purple', orderIndex: 0 }],
+            },
+            {
+              id: qMultiId,
+              formId: pgFormId,
+              questionType: 'MULTIPLE_CHOICE',
+              title: 'Features',
+              isRequired: false,
+              orderIndex: 2,
+              validationRules: null,
+              options: [{ id: 'o2', label: 'Feature A', value: 'feat_a', orderIndex: 0 }],
+            },
+            {
+              id: qYesNoIdPg,
+              formId: pgFormId,
+              questionType: 'YES_NO',
+              title: 'Recommend?',
+              isRequired: true,
+              orderIndex: 3,
+              validationRules: null,
+              options: [],
+            },
+          ]),
+        },
+        feedbackResponse: {
+          count: vi.fn().mockResolvedValue(4),
+        },
+        feedbackAnswer: {
+          findMany: findManyAnswersSpy,
+        },
+        $queryRaw: queryRawSpy,
+      };
+
+      const withTenantContextSpy = vi.fn(
+        async (_companyId: string, _userId: string | undefined, fn: (tx: typeof mockTx) => Promise<unknown>) =>
+          fn(mockTx)
+      );
+      const pgPrisma = {
+        isInMemory: false,
+        withTenantContext: withTenantContextSpy,
+      } as unknown as PrismaService;
+
+      const pgService = new AnalyticsService(pgPrisma);
+      const res = await pgService.getQuestionAnalytics(tenantA, pgFormId, { formId: pgFormId });
+
+      // 1. Assert feedbackAnswer.findMany was NEVER called
+      expect(findManyAnswersSpy).not.toHaveBeenCalled();
+
+      // 2. Assert executed inside withTenantContext
+      expect(withTenantContextSpy).toHaveBeenCalledWith(
+        tenantA,
+        undefined,
+        expect.any(Function)
+      );
+
+      // 3. Assert SQL safety, deterministic dedup, and JSONB guardrails
+      expect(queryRawSpy).toHaveBeenCalledTimes(4);
+      for (const call of capturedSqlCalls) {
+        expect(call.sql).toContain('DISTINCT ON (a."questionId", a."responseId")');
+        expect(call.sql).toContain('ORDER BY a."questionId", a."responseId", a."createdAt" ASC, a."id" ASC');
+        expect(call.sql).toContain('r."companyId" =');
+        expect(call.sql).toContain('r."formId" =');
+        expect(call.values).toContain(tenantA);
+        expect(call.values).toContain(pgFormId);
+      }
+      expect(capturedSqlCalls[3].sql).toContain('jsonb_typeof');
+      expect(capturedSqlCalls[3].sql).toContain('jsonb_array_elements');
+
+      // 4. Assert reconstructed metrics and historical isolation
+      const qRating = res.questions.find((q) => q.questionId === qRatingShiftId);
+      expect(qRating?.historicalTitles).toEqual(['Legacy Text Question']);
+      expect(qRating?.totalAnswers).toBe(3); // Excludes the 2 SHORT_TEXT v1 answers
+      expect(qRating?.ratingMetrics?.averageRating).toBe(4.33); // (5+5+3)/3
+      expect(qRating?.versions).toHaveLength(2);
+      expect(qRating?.versions?.find((v) => v.questionType === 'SHORT_TEXT')?.textMetrics).toEqual({
+        textAnswersCount: 2,
+        averageLength: 7.5,
+      });
+
+      const qSingle = res.questions.find((q) => q.questionId === qSingleId);
+      expect(qSingle?.totalAnswers).toBe(3);
+      const purpleOpt = qSingle?.choiceMetrics?.options.find((o) => o.value === 'purple');
+      expect(purpleOpt?.label).toBe('Purple');
+      expect(purpleOpt?.count).toBe(3);
+      expect(purpleOpt?.historicalLabels).toEqual(['Deep Purple']);
+
+      const qMulti = res.questions.find((q) => q.questionId === qMultiId);
+      expect(qMulti?.totalAnswers).toBe(2); // distinctRespondents from GROUPING SETS rollup
+      const featA = qMulti?.choiceMetrics?.options.find((o) => o.value === 'feat_a');
+      const featDel = qMulti?.choiceMetrics?.options.find((o) => o.value === 'feat_deleted');
+      expect(featA?.percentage).toBe(100);
+      expect(featDel?.label).toBe('Removed Feature');
+      expect(featDel?.percentage).toBe(50);
+
+      const qYn = res.questions.find((q) => q.questionId === qYesNoIdPg);
+      expect(qYn?.yesNoMetrics).toEqual({
+        yesCount: 3,
+        noCount: 1,
+        yesPercentage: 75,
+        noPercentage: 25,
+      });
+    });
+
+    it('short-circuits additional SQL queries when summaryRows is empty and still never calls feedbackAnswer.findMany()', async () => {
+      const pgFormId = 'f0000021-1111-2222-3333-444455556666';
+      const findManyAnswersSpy = vi.fn();
+      const queryRawSpy = vi.fn().mockResolvedValue([]);
+
+      const mockTx = {
+        feedbackForm: {
+          findFirst: vi.fn().mockResolvedValue({ id: pgFormId, companyId: tenantA, title: 'Empty Answers' }),
+        },
+        formQuestion: {
+          findMany: vi.fn().mockResolvedValue([
+            {
+              id: 'q0000021-1111-2222-3333-444455556661',
+              formId: pgFormId,
+              questionType: 'SHORT_TEXT',
+              title: 'Comment',
+              isRequired: false,
+              orderIndex: 0,
+              validationRules: null,
+              options: [],
+            },
+          ]),
+        },
+        feedbackResponse: { count: vi.fn().mockResolvedValue(0) },
+        feedbackAnswer: { findMany: findManyAnswersSpy },
+        $queryRaw: queryRawSpy,
+      };
+
+      const pgPrisma = {
+        isInMemory: false,
+        withTenantContext: vi.fn(async (_companyId, _userId, fn) => fn(mockTx)),
+      } as unknown as PrismaService;
+
+      const pgService = new AnalyticsService(pgPrisma);
+      const res = await pgService.getQuestionAnalytics(tenantA, pgFormId, { formId: pgFormId });
+
+      expect(findManyAnswersSpy).not.toHaveBeenCalled();
+      expect(queryRawSpy).toHaveBeenCalledTimes(1);
+      expect(res.questions[0].totalAnswers).toBe(0);
+      expect(res.questions[0].textMetrics).toEqual({ textAnswersCount: 0, averageLength: 0 });
     });
   });
 });

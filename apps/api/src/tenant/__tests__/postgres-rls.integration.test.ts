@@ -461,6 +461,8 @@ describe.skipIf(!hasRealPostgres)('PostgreSQL Row-Level Security (RLS) Integrati
             questionId: questionA.id,
             questionTitle: 'Rate your experience',
             questionType: 'RATING',
+            questionVersionSnapshot: 1,
+            validationRulesSnapshot: { minRating: 1, maxRating: 5 },
             numberValue: 5,
           },
         });
@@ -478,12 +480,42 @@ describe.skipIf(!hasRealPostgres)('PostgreSQL Row-Level Security (RLS) Integrati
           },
         });
 
-        await tx.feedbackResponse.create({
+        const questionB = await tx.formQuestion.create({
+          data: {
+            formId: formB.id,
+            questionType: 'MULTIPLE_CHOICE',
+            title: 'Which channels do you use?',
+            orderIndex: 0,
+            options: {
+              create: [
+                { label: 'Email', value: 'email', orderIndex: 0 },
+                { label: 'Slack', value: 'slack', orderIndex: 1 },
+              ],
+            },
+          },
+        });
+
+        const respB = await tx.feedbackResponse.create({
           data: {
             companyId: tenantB.id,
             formId: formB.id,
             submissionToken: `tok_b_${Date.now()}`,
             isAnonymous: true,
+          },
+        });
+
+        await tx.feedbackAnswer.create({
+          data: {
+            responseId: respB.id,
+            questionId: questionB.id,
+            questionTitle: 'Which channels do you use?',
+            questionType: 'MULTIPLE_CHOICE',
+            questionVersionSnapshot: 1,
+            selectedOptions: [
+              { label: 'Email', value: 'email' },
+              { label: 'Slack', value: 'slack' },
+            ],
+            jsonValue: ['email', 'slack'],
           },
         });
       });
@@ -519,9 +551,31 @@ describe.skipIf(!hasRealPostgres)('PostgreSQL Row-Level Security (RLS) Integrati
       expect(ratingsB.overallAverage).toBeNull();
     });
 
+    it('allows Tenant A and Tenant B to retrieve their own PostgreSQL-aggregated question analytics strictly isolated', async () => {
+      const qAnalyticsA = await analyticsService.getQuestionAnalytics(tenantA.id, formA.id, {
+        formId: formA.id,
+      });
+      expect(qAnalyticsA.formId).toBe(formA.id);
+      expect(qAnalyticsA.totalResponses).toBe(1);
+      expect(qAnalyticsA.questions).toHaveLength(1);
+      expect(qAnalyticsA.questions[0].ratingMetrics?.averageRating).toBe(5);
+
+      const qAnalyticsB = await analyticsService.getQuestionAnalytics(tenantB.id, formB.id, {
+        formId: formB.id,
+      });
+      expect(qAnalyticsB.formId).toBe(formB.id);
+      expect(qAnalyticsB.totalResponses).toBe(1);
+      expect(qAnalyticsB.questions).toHaveLength(1);
+      expect(qAnalyticsB.questions[0].choiceMetrics?.options.find((o: any) => o.value === 'email')?.percentage).toBe(100);
+      expect(qAnalyticsB.questions[0].choiceMetrics?.options.find((o: any) => o.value === 'slack')?.percentage).toBe(100);
+    });
+
     it('prevents Tenant A from retrieving question analytics for Tenant B form', async () => {
       await expect(
         analyticsService.getQuestionAnalytics(tenantA.id, formB.id, { formId: formB.id })
+      ).rejects.toThrow();
+      await expect(
+        analyticsService.getQuestionAnalytics(tenantB.id, formA.id, { formId: formA.id })
       ).rejects.toThrow();
     });
 

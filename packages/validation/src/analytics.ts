@@ -156,6 +156,20 @@ export const analyticsRatingsQuerySchema = z
     }
   );
 
+export const MAX_QUESTION_ANALYTICS_RANGE_DAYS = 365;
+export const MAX_QUESTION_ANALYTICS_RANGE_MS =
+  MAX_QUESTION_ANALYTICS_RANGE_DAYS * 24 * 60 * 60 * 1000;
+export const DEFAULT_ANALYTICS_WINDOW_DAYS = 30;
+
+function parseEffectiveEndTimestampMs(rawEnd: string): number {
+  const trimmed = rawEnd.trim();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
+    const [y, m, d] = trimmed.split('-').map(Number);
+    return Date.UTC(y, m - 1, d, 23, 59, 59, 999);
+  }
+  return new Date(trimmed).getTime();
+}
+
 export const analyticsQuestionsQuerySchema = z
   .object({
     formId: z.string().uuid('formId must be a valid UUID'),
@@ -165,13 +179,42 @@ export const analyticsQuestionsQuerySchema = z
   .refine(
     (data) => {
       if (data.startDate && data.endDate) {
-        return new Date(data.startDate).getTime() <= new Date(data.endDate).getTime();
+        const startMs = new Date(data.startDate.trim()).getTime();
+        const endMs = parseEffectiveEndTimestampMs(data.endDate);
+        if (isNaN(startMs) || isNaN(endMs)) return true;
+        return startMs <= endMs;
       }
       return true;
     },
     {
       message: 'startDate must be before or equal to endDate',
       path: ['startDate'],
+    }
+  )
+  .refine(
+    (data) => {
+      if (data.startDate && data.endDate) {
+        const startMs = new Date(data.startDate.trim()).getTime();
+        const endMs = parseEffectiveEndTimestampMs(data.endDate);
+        if (isNaN(startMs) || isNaN(endMs)) return true;
+        return endMs - startMs <= MAX_QUESTION_ANALYTICS_RANGE_MS;
+      }
+      if (data.startDate && !data.endDate) {
+        const startMs = new Date(data.startDate.trim()).getTime();
+        if (isNaN(startMs)) return true;
+        return Date.now() - startMs <= MAX_QUESTION_ANALYTICS_RANGE_MS;
+      }
+      if (!data.startDate && data.endDate) {
+        const endMs = parseEffectiveEndTimestampMs(data.endDate);
+        if (isNaN(endMs)) return true;
+        const startMs = endMs - DEFAULT_ANALYTICS_WINDOW_DAYS * 24 * 60 * 60 * 1000;
+        return endMs - startMs <= MAX_QUESTION_ANALYTICS_RANGE_MS;
+      }
+      return true;
+    },
+    {
+      message: `Question analytics date range cannot exceed ${MAX_QUESTION_ANALYTICS_RANGE_DAYS} days`,
+      path: ['endDate'],
     }
   );
 

@@ -15,6 +15,8 @@ import {
   analyticsQuestionsQuerySchema,
   analyticsFormsQuerySchema,
   isValidIsoCalendarDate,
+  MAX_QUESTION_ANALYTICS_RANGE_DAYS,
+  MAX_QUESTION_ANALYTICS_RANGE_MS,
 } from '@feedbackhub/validation';
 import type {
   AnalyticsOverviewResponse,
@@ -52,6 +54,33 @@ interface ResolvedRatingScale {
   verified: boolean;
   minRating: number;
   maxRating: number;
+}
+
+interface QuestionVersionScaleAgg {
+  minRating: number;
+  maxRating: number;
+  count: number;
+  sum: number;
+  distMap: Map<number, number>;
+}
+
+interface QuestionVersionAggBucket {
+  version: number | null;
+  questionType: QuestionType;
+  questionTitle: string | null;
+  validationRules: Record<string, unknown> | null;
+  textAnswersCount: number;
+  textTotalLength: number;
+  yesCount: number;
+  noCount: number;
+  ratingScalesMap: Map<string, QuestionVersionScaleAgg>;
+  choiceCountsMap: Map<string, Map<string | null, number>>;
+  choiceRespondents: number;
+}
+
+interface QuestionAggData {
+  titlesByQuestion: Map<string, Set<string>>;
+  versionsByQuestion: Map<string, Map<string, QuestionVersionAggBucket>>;
 }
 
 @Injectable()
@@ -1283,8 +1312,8 @@ export class AnalyticsService {
 
   /**
    * 4. GET /analytics/questions
-   * Deep question-level analysis with respondent-based percentages, historical snapshot preservation,
-   * version-aware breakdowns, and effective date range transparency.
+   * Deep question-level analysis with PostgreSQL-side aggregation, respondent-based percentages,
+   * historical snapshot preservation, version-aware breakdowns, and effective date range transparency.
    */
   async getQuestionAnalytics(
     companyId: string,
@@ -1308,7 +1337,13 @@ export class AnalyticsService {
         query.endDate
       );
 
-      // Fetch questions with active and historical options
+      if (effectiveEnd.getTime() - effectiveStart.getTime() > MAX_QUESTION_ANALYTICS_RANGE_MS) {
+        throw new BadRequestException(
+          `Question analytics date range cannot exceed ${MAX_QUESTION_ANALYTICS_RANGE_DAYS} days`
+        );
+      }
+
+      // Fetch questions metadata (bounded per form) with active and historical options
       const questions = await tx.formQuestion.findMany({
         where: { formId: targetFormId },
         include: {
@@ -1319,7 +1354,6 @@ export class AnalyticsService {
         orderBy: { orderIndex: 'asc' },
       });
 
-      // Count total distinct form responses in window
       const responseWhere: any = {
         companyId,
         formId: targetFormId,
@@ -1333,699 +1367,22 @@ export class AnalyticsService {
         where: responseWhere,
       });
 
-      // Fetch answers with historical snapshots
-      const answers = await tx.feedbackAnswer.findMany({
-        where: {
-          response: responseWhere,
-        },
-        select: {
-          id: true,
-          responseId: true,
-          questionId: true,
-          questionTitle: true,
-          questionType: true,
-          questionVersionSnapshot: true,
-          validationRulesSnapshot: true,
-          selectedOptionLabel: true,
-          selectedOptionValue: true,
-          selectedOptions: true,
-          textValue: true,
-          numberValue: true,
-          booleanValue: true,
-          jsonValue: true,
-        },
-      });
-
-      // Group answers by questionId
-      const answersByQuestion = new Map<string, any[]>();
-      for (const ans of answers) {
-        if (!answersByQuestion.has(ans.questionId)) {
-          answersByQuestion.set(ans.questionId, []);
-        }
-        answersByQuestion.get(ans.questionId)!.push(ans);
-      }
-
-      const questionAnalyticsList: QuestionAnalyticsItem[] = [];
-
-      for (const q of questions) {
-        const qAnswers = answersByQuestion.get(q.id) || [];
-
-        // Deduplicate duplicate answer rows for the same responseId
-        const seenResponseIds = new Set<string>();
-        const dedupedAnswers: any[] = [];
-        for (const ans of qAnswers) {
-          if (!seenResponseIds.has(ans.responseId)) {
-            seenResponseIds.add(ans.responseId);
-            dedupedAnswers.push(ans);
-          }
-        }
-
-        // Collect distinct historical titles
-        const historicalTitlesSet = new Set<string>();
-        for (const ans of dedupedAnswers) {
-          if (ans.questionTitle && ans.questionTitle.trim() !== '') {
-            historicalTitlesSet.add(ans.questionTitle.trim());
-          }
-        }
-        const historicalTitles = Array.from(historicalTitlesSet).filter((t) => t !== q.title);
-
-        // Group answers by version identity (questionVersionSnapshot + historical questionType)
-        const versionGroups = new Map<string, any[]>();
-        for (const ans of dedupedAnswers) {
-          const vKey = `${ans.questionVersionSnapshot ?? 'legacy'}_${ans.questionType || q.questionType}`;
-          if (!versionGroups.has(vKey)) {
-            versionGroups.set(vKey, []);
-          }
-          versionGroups.get(vKey)!.push(ans);
-        }
-
-        // Build version analytics breakdown
-        const versions: QuestionVersionAnalytics[] = [];
-
-        for (const [, vAnswers] of versionGroups.entries()) {
-          const sample = vAnswers[0];
-          const histType = (sample.questionType || q.questionType) as QuestionType;
-          const histVersion = sample.questionVersionSnapshot ?? null;
-          const histTitle = sample.questionTitle || q.title;
-          const histRules = sample.validationRulesSnapshot || (sample.question?.validationRules ?? null);
-
-          // Count distinct answered respondents for this version
-          const vDistinctRespondents = new Set<string>();
-          for (const ans of vAnswers) {
-            let hasAns = false;
-            if (histType === 'SHORT_TEXT' || histType === 'LONG_TEXT') {
-              hasAns = Boolean(ans.textValue && ans.textValue.trim() !== '');
-            } else if (['RATING', 'CSAT', 'NPS', 'LIKERT_SCALE'].includes(histType)) {
-              const sc = this.resolveAnswerRatingScale(ans);
-              if (sc.verified && this.isValidRatingValue(ans.numberValue, sc.minRating, sc.maxRating)) {
-                hasAns = true;
-              }
-            } else if (histType === 'SINGLE_CHOICE') {
-              hasAns = Boolean(ans.selectedOptionValue || ans.textValue);
-            } else if (histType === 'MULTIPLE_CHOICE') {
-              const sels = ans.selectedOptions || ans.jsonValue;
-              hasAns = Boolean(
-                (Array.isArray(sels) && sels.length > 0) ||
-                  (ans.textValue && ans.textValue.trim() !== '')
-              );
-            } else if (histType === 'YES_NO') {
-              hasAns =
-                ans.booleanValue !== null && ans.booleanValue !== undefined
-                  ? true
-                  : typeof ans.textValue === 'string' &&
-                    ['yes', 'no', 'true', 'false'].includes(ans.textValue.trim().toLowerCase());
-            }
-            if (hasAns) vDistinctRespondents.add(ans.responseId);
-          }
-
-          const vItem: QuestionVersionAnalytics = {
-            version: histVersion,
-            questionType: histType,
-            questionTitle: histTitle,
-            validationRules: histRules,
-            totalAnswers: vDistinctRespondents.size,
-            answeredRespondents: vDistinctRespondents.size,
-          };
-
-          if (histType === 'SHORT_TEXT' || histType === 'LONG_TEXT') {
-            let totalLen = 0;
-            let validCount = 0;
-            for (const ans of vAnswers) {
-              if (vDistinctRespondents.has(ans.responseId)) {
-                const txt = ans.textValue?.trim() || '';
-                totalLen += txt.length;
-                validCount++;
-              }
-            }
-            vItem.textMetrics = {
-              textAnswersCount: validCount,
-              averageLength:
-                validCount > 0 ? Math.round((totalLen / validCount) * 10) / 10 : 0,
-            };
-          } else if (['RATING', 'CSAT', 'NPS', 'LIKERT_SCALE'].includes(histType)) {
-            let minR = 1;
-            let maxR = 5;
-            const distMap = new Map<number, number>();
-            const vScaleBreakdownsMap = new Map<
-              string,
-              { minRating: number; maxRating: number; count: number; sum: number; distMap: Map<number, number> }
-            >();
-
-            for (const ans of vAnswers) {
-              const sc = this.resolveAnswerRatingScale(ans);
-              if (sc.verified && this.isValidRatingValue(ans.numberValue, sc.minRating, sc.maxRating)) {
-                minR = sc.minRating;
-                maxR = sc.maxRating;
-                const scKey = `${minR}-${maxR}`;
-                if (!vScaleBreakdownsMap.has(scKey)) {
-                  const dm = new Map<number, number>();
-                  for (let r = minR; r <= maxR; r++) dm.set(r, 0);
-                  vScaleBreakdownsMap.set(scKey, { minRating: minR, maxRating: maxR, count: 0, sum: 0, distMap: dm });
-                }
-                const bEntry = vScaleBreakdownsMap.get(scKey)!;
-                bEntry.count++;
-                bEntry.sum += ans.numberValue!;
-                const score = Math.round(ans.numberValue!);
-                bEntry.distMap.set(score, (bEntry.distMap.get(score) || 0) + 1);
-
-                distMap.set(score, (distMap.get(score) || 0) + 1);
-              }
-            }
-
-            const vRatingScalesList: RatingScaleBreakdown[] = Array.from(vScaleBreakdownsMap.values()).map((s) => {
-              const avg = s.count > 0 ? Math.round((s.sum / s.count) * 100) / 100 : 0;
-              const distribution: RatingScoreDistribution[] = [];
-              for (let r = s.minRating; r <= s.maxRating; r++) {
-                const cnt = s.distMap.get(r) || 0;
-                const pct = s.count > 0 ? Math.round((cnt / s.count) * 10000) / 100 : 0;
-                distribution.push({ rating: r, count: cnt, percentage: pct });
-              }
-              return {
-                minRating: s.minRating,
-                maxRating: s.maxRating,
-                averageRating: avg,
-                count: s.count,
-                distribution,
-              };
-            });
-
-            if (vRatingScalesList.length > 0) {
-              vItem.ratingScales = vRatingScalesList;
-            }
-
-            if (vRatingScalesList.length === 1) {
-              const single = vRatingScalesList[0];
-              vItem.ratingMetrics = {
-                averageRating: single.averageRating,
-                scale: { minRating: single.minRating, maxRating: single.maxRating },
-                distribution: single.distribution,
-              };
-            } else if (vRatingScalesList.length === 0) {
-              const rules = histRules as any;
-              const qMin = typeof rules?.minRating === 'number' ? rules.minRating : (histType === 'NPS' ? 0 : 1);
-              const qMax = typeof rules?.maxRating === 'number' ? rules.maxRating : (histType === 'NPS' ? 10 : 5);
-              const distribution: RatingScoreDistribution[] = [];
-              for (let r = qMin; r <= qMax; r++) {
-                distribution.push({ rating: r, count: 0, percentage: 0 });
-              }
-              vItem.ratingMetrics = {
-                averageRating: 0,
-                scale: { minRating: qMin, maxRating: qMax },
-                distribution,
-              };
-            }
-          } else if (histType === 'SINGLE_CHOICE') {
-            const vOptionsMap = new Map<
-              string,
-              {
-                label: string;
-                value: string;
-                count: number;
-                historicalLabels: Set<string>;
-              }
-            >();
-
-            if (q.options && Array.isArray(q.options)) {
-              for (const opt of q.options) {
-                vOptionsMap.set(opt.value, {
-                  label: opt.label,
-                  value: opt.value,
-                  count: 0,
-                  historicalLabels: new Set(),
-                });
-              }
-            }
-
-            for (const ans of vAnswers) {
-              if (!vDistinctRespondents.has(ans.responseId)) continue;
-              const optVal = ans.selectedOptionValue || ans.textValue;
-              const currentOpt = q.options?.find((o: any) => o.value === optVal);
-              const optLabel = currentOpt?.label || ans.selectedOptionLabel || optVal;
-
-              if (optVal) {
-                if (!vOptionsMap.has(optVal)) {
-                  vOptionsMap.set(optVal, {
-                    label: optLabel || optVal,
-                    value: optVal,
-                    count: 0,
-                    historicalLabels: new Set(),
-                  });
-                }
-                const entry = vOptionsMap.get(optVal)!;
-                entry.count++;
-                if (ans.selectedOptionLabel && ans.selectedOptionLabel !== entry.label) {
-                  entry.historicalLabels.add(ans.selectedOptionLabel);
-                }
-              }
-            }
-
-            const options: ChoiceOptionAnalytics[] = Array.from(vOptionsMap.values()).map((opt) => ({
-              label: opt.label,
-              value: opt.value,
-              count: opt.count,
-              percentage:
-                vDistinctRespondents.size > 0
-                  ? Math.round((opt.count / vDistinctRespondents.size) * 10000) / 100
-                  : 0,
-              historicalLabels:
-                opt.historicalLabels.size > 0 ? Array.from(opt.historicalLabels) : undefined,
-            }));
-
-            vItem.choiceMetrics = { options };
-          } else if (histType === 'MULTIPLE_CHOICE') {
-            const vOptionsMap = new Map<
-              string,
-              {
-                label: string;
-                value: string;
-                count: number;
-                historicalLabels: Set<string>;
-              }
-            >();
-
-            if (q.options && Array.isArray(q.options)) {
-              for (const opt of q.options) {
-                vOptionsMap.set(opt.value, {
-                  label: opt.label,
-                  value: opt.value,
-                  count: 0,
-                  historicalLabels: new Set(),
-                });
-              }
-            }
-
-            for (const ans of vAnswers) {
-              if (!vDistinctRespondents.has(ans.responseId)) continue;
-
-              let selections: Array<{ label?: string; value: string }> = [];
-              if (ans.selectedOptions && Array.isArray(ans.selectedOptions)) {
-                selections = ans.selectedOptions;
-              } else if (ans.jsonValue && Array.isArray(ans.jsonValue)) {
-                selections = ans.jsonValue.map((it: any) =>
-                  typeof it === 'string' ? { label: it, value: it } : it
-                );
-              } else if (ans.textValue) {
-                selections = ans.textValue.split(',').map((s: string) => ({
-                  label: s.trim(),
-                  value: s.trim(),
-                }));
-              }
-
-              const selectedValuesInThisResponse = new Set<string>();
-
-              for (const sel of selections) {
-                if (sel && sel.value && !selectedValuesInThisResponse.has(sel.value)) {
-                  selectedValuesInThisResponse.add(sel.value);
-                  const currentOpt = q.options?.find((o: any) => o.value === sel.value);
-                  const optLabel = currentOpt?.label || sel.label || sel.value;
-
-                  if (!vOptionsMap.has(sel.value)) {
-                    vOptionsMap.set(sel.value, {
-                      label: optLabel || sel.value,
-                      value: sel.value,
-                      count: 0,
-                      historicalLabels: new Set(),
-                    });
-                  }
-                  const entry = vOptionsMap.get(sel.value)!;
-                  entry.count++;
-                  if (sel.label && sel.label !== entry.label) {
-                    entry.historicalLabels.add(sel.label);
-                  }
-                }
-              }
-            }
-
-            const options: ChoiceOptionAnalytics[] = Array.from(vOptionsMap.values()).map((opt) => ({
-              label: opt.label,
-              value: opt.value,
-              count: opt.count,
-              percentage:
-                vDistinctRespondents.size > 0
-                  ? Math.round((opt.count / vDistinctRespondents.size) * 10000) / 100
-                  : 0,
-              historicalLabels:
-                opt.historicalLabels.size > 0 ? Array.from(opt.historicalLabels) : undefined,
-            }));
-
-            vItem.choiceMetrics = { options };
-          } else if (histType === 'YES_NO') {
-            let yesCount = 0;
-            let noCount = 0;
-
-            for (const ans of vAnswers) {
-              if (!vDistinctRespondents.has(ans.responseId)) continue;
-
-              if (ans.booleanValue === true) {
-                yesCount++;
-              } else if (ans.booleanValue === false) {
-                noCount++;
-              } else if (ans.textValue) {
-                const val = ans.textValue.trim().toLowerCase();
-                if (val === 'yes' || val === 'true') {
-                  yesCount++;
-                } else if (val === 'no' || val === 'false') {
-                  noCount++;
-                }
-              }
-            }
-
-            const answeredYesNo = yesCount + noCount;
-            vItem.yesNoMetrics = {
-              yesCount,
-              noCount,
-              yesPercentage:
-                answeredYesNo > 0 ? Math.round((yesCount / answeredYesNo) * 10000) / 100 : 0,
-              noPercentage:
-                answeredYesNo > 0 ? Math.round((noCount / answeredYesNo) * 10000) / 100 : 0,
-            };
-          }
-
-          versions.push(vItem);
-        }
-
-        // Determine distinct answered respondents for the CURRENT question type only
-        const currentTypeAnswers = dedupedAnswers.filter(
-          (ans) => (ans.questionType || q.questionType) === q.questionType
-        );
-
-        const currentDistinctRespondents = new Set<string>();
-        for (const ans of currentTypeAnswers) {
-          let hasAnswer = false;
-          if (q.questionType === 'SHORT_TEXT' || q.questionType === 'LONG_TEXT') {
-            hasAnswer = Boolean(ans.textValue && ans.textValue.trim() !== '');
-          } else if (['RATING', 'CSAT', 'NPS', 'LIKERT_SCALE'].includes(q.questionType)) {
-            const sc = this.resolveAnswerRatingScale(ans);
-            if (sc.verified && this.isValidRatingValue(ans.numberValue, sc.minRating, sc.maxRating)) {
-              hasAnswer = true;
-            }
-          } else if (q.questionType === 'SINGLE_CHOICE') {
-            hasAnswer = Boolean(ans.selectedOptionValue || ans.textValue);
-          } else if (q.questionType === 'MULTIPLE_CHOICE') {
-            const sels = ans.selectedOptions || ans.jsonValue;
-            hasAnswer = Boolean(
-              (Array.isArray(sels) && sels.length > 0) ||
-                (ans.textValue && ans.textValue.trim() !== '')
-            );
-          } else if (q.questionType === 'YES_NO') {
-            hasAnswer =
-              ans.booleanValue !== null && ans.booleanValue !== undefined
-                ? true
-                : typeof ans.textValue === 'string' &&
-                  ['yes', 'no', 'true', 'false'].includes(ans.textValue.trim().toLowerCase());
-          }
-          if (hasAnswer) {
-            currentDistinctRespondents.add(ans.responseId);
-          }
-        }
-
-        const totalAnswers = currentDistinctRespondents.size;
-        const responseRate =
-          totalResponses > 0 ? Math.round((totalAnswers / totalResponses) * 10000) / 100 : 0;
-
-        const item: QuestionAnalyticsItem = {
-          questionId: q.id,
-          questionTitle: q.title,
-          historicalTitles: historicalTitles.length > 0 ? historicalTitles : undefined,
-          questionType: q.questionType as any,
-          isRequired: q.isRequired,
-          orderIndex: q.orderIndex,
-          totalAnswers,
-          responseRate,
-          versions: versions.length > 0 ? versions : undefined,
-        };
-
-        // Populate primary metrics matching current question type
-        switch (q.questionType) {
-          case 'SHORT_TEXT':
-          case 'LONG_TEXT': {
-            let totalLength = 0;
-            let validTextCount = 0;
-            for (const ans of currentTypeAnswers) {
-              if (currentDistinctRespondents.has(ans.responseId)) {
-                const txt = ans.textValue?.trim() || '';
-                totalLength += txt.length;
-                validTextCount++;
-              }
-            }
-            item.textMetrics = {
-              textAnswersCount: validTextCount,
-              averageLength:
-                validTextCount > 0 ? Math.round((totalLength / validTextCount) * 10) / 10 : 0,
-            };
-            break;
-          }
-
-          case 'RATING':
-          case 'CSAT':
-          case 'NPS':
-          case 'LIKERT_SCALE': {
-            const rules = q.validationRules as any;
-            const qMin = typeof rules?.minRating === 'number' ? rules.minRating : (q.questionType === 'NPS' ? 0 : 1);
-            const qMax = typeof rules?.maxRating === 'number' ? rules.maxRating : (q.questionType === 'NPS' ? 10 : 5);
-
-            const currentScaleMap = new Map<
-              string,
-              { minRating: number; maxRating: number; count: number; sum: number; distMap: Map<number, number> }
-            >();
-
-            for (const ans of currentTypeAnswers) {
-              const sc = this.resolveAnswerRatingScale(ans);
-              if (sc.verified && this.isValidRatingValue(ans.numberValue, sc.minRating, sc.maxRating)) {
-                const scKey = `${sc.minRating}-${sc.maxRating}`;
-                if (!currentScaleMap.has(scKey)) {
-                  const dm = new Map<number, number>();
-                  for (let r = sc.minRating; r <= sc.maxRating; r++) dm.set(r, 0);
-                  currentScaleMap.set(scKey, {
-                    minRating: sc.minRating,
-                    maxRating: sc.maxRating,
-                    count: 0,
-                    sum: 0,
-                    distMap: dm,
-                  });
-                }
-                const bEntry = currentScaleMap.get(scKey)!;
-                bEntry.count++;
-                bEntry.sum += ans.numberValue!;
-                const score = Math.round(ans.numberValue!);
-                bEntry.distMap.set(score, (bEntry.distMap.get(score) || 0) + 1);
-              }
-            }
-
-            const ratingScalesList: RatingScaleBreakdown[] = Array.from(
-              currentScaleMap.values()
-            ).map((s) => {
-              const avg = s.count > 0 ? Math.round((s.sum / s.count) * 100) / 100 : 0;
-              const distribution: RatingScoreDistribution[] = [];
-              for (let r = s.minRating; r <= s.maxRating; r++) {
-                const cnt = s.distMap.get(r) || 0;
-                const pct = s.count > 0 ? Math.round((cnt / s.count) * 10000) / 100 : 0;
-                distribution.push({ rating: r, count: cnt, percentage: pct });
-              }
-              return {
-                minRating: s.minRating,
-                maxRating: s.maxRating,
-                averageRating: avg,
-                count: s.count,
-                distribution,
-              };
-            });
-
-            if (ratingScalesList.length > 0) {
-              item.ratingScales = ratingScalesList;
-            }
-
-            if (ratingScalesList.length === 1) {
-              const single = ratingScalesList[0];
-              item.ratingMetrics = {
-                averageRating: single.averageRating,
-                scale: { minRating: single.minRating, maxRating: single.maxRating },
-                distribution: single.distribution,
-              };
-            } else if (ratingScalesList.length === 0) {
-              const distribution: RatingScoreDistribution[] = [];
-              for (let r = qMin; r <= qMax; r++) {
-                distribution.push({ rating: r, count: 0, percentage: 0 });
-              }
-              item.ratingMetrics = {
-                averageRating: 0,
-                scale: { minRating: qMin, maxRating: qMax },
-                distribution,
-              };
-            }
-            break;
-          }
-
-          case 'SINGLE_CHOICE': {
-            const optionsMap = new Map<
-              string,
-              {
-                label: string;
-                value: string;
-                count: number;
-                historicalLabels: Set<string>;
-              }
-            >();
-
-            if (q.options && Array.isArray(q.options)) {
-              for (const opt of q.options) {
-                optionsMap.set(opt.value, {
-                  label: opt.label,
-                  value: opt.value,
-                  count: 0,
-                  historicalLabels: new Set(),
-                });
-              }
-            }
-
-            for (const ans of currentTypeAnswers) {
-              if (!currentDistinctRespondents.has(ans.responseId)) continue;
-              const optVal = ans.selectedOptionValue || ans.textValue;
-              const optLabel = ans.selectedOptionLabel || optVal;
-
-              if (optVal) {
-                if (!optionsMap.has(optVal)) {
-                  optionsMap.set(optVal, {
-                    label: optLabel || optVal,
-                    value: optVal,
-                    count: 0,
-                    historicalLabels: new Set(),
-                  });
-                }
-                const entry = optionsMap.get(optVal)!;
-                entry.count++;
-                if (ans.selectedOptionLabel && ans.selectedOptionLabel !== entry.label) {
-                  entry.historicalLabels.add(ans.selectedOptionLabel);
-                }
-              }
-            }
-
-            const options: ChoiceOptionAnalytics[] = Array.from(optionsMap.values()).map((opt) => ({
-              label: opt.label,
-              value: opt.value,
-              count: opt.count,
-              percentage:
-                totalAnswers > 0 ? Math.round((opt.count / totalAnswers) * 10000) / 100 : 0,
-              historicalLabels:
-                opt.historicalLabels.size > 0 ? Array.from(opt.historicalLabels) : undefined,
-            }));
-
-            item.choiceMetrics = { options };
-            break;
-          }
-
-          case 'MULTIPLE_CHOICE': {
-            const optionsMap = new Map<
-              string,
-              {
-                label: string;
-                value: string;
-                count: number;
-                historicalLabels: Set<string>;
-              }
-            >();
-
-            if (q.options && Array.isArray(q.options)) {
-              for (const opt of q.options) {
-                optionsMap.set(opt.value, {
-                  label: opt.label,
-                  value: opt.value,
-                  count: 0,
-                  historicalLabels: new Set(),
-                });
-              }
-            }
-
-            for (const ans of currentTypeAnswers) {
-              if (!currentDistinctRespondents.has(ans.responseId)) continue;
-
-              let selections: Array<{ label?: string; value: string }> = [];
-              if (ans.selectedOptions && Array.isArray(ans.selectedOptions)) {
-                selections = ans.selectedOptions;
-              } else if (ans.jsonValue && Array.isArray(ans.jsonValue)) {
-                selections = ans.jsonValue.map((it: any) =>
-                  typeof it === 'string' ? { label: it, value: it } : it
-                );
-              } else if (ans.textValue) {
-                selections = ans.textValue.split(',').map((s: string) => ({
-                  label: s.trim(),
-                  value: s.trim(),
-                }));
-              }
-
-              const selectedValuesInThisResponse = new Set<string>();
-
-              for (const sel of selections) {
-                if (sel && sel.value && !selectedValuesInThisResponse.has(sel.value)) {
-                  selectedValuesInThisResponse.add(sel.value);
-
-                  if (!optionsMap.has(sel.value)) {
-                    optionsMap.set(sel.value, {
-                      label: sel.label || sel.value,
-                      value: sel.value,
-                      count: 0,
-                      historicalLabels: new Set(),
-                    });
-                  }
-                  const entry = optionsMap.get(sel.value)!;
-                  entry.count++;
-                  if (sel.label && sel.label !== entry.label) {
-                    entry.historicalLabels.add(sel.label);
-                  }
-                }
-              }
-            }
-
-            const options: ChoiceOptionAnalytics[] = Array.from(optionsMap.values()).map((opt) => ({
-              label: opt.label,
-              value: opt.value,
-              count: opt.count,
-              percentage:
-                totalAnswers > 0 ? Math.round((opt.count / totalAnswers) * 10000) / 100 : 0,
-              historicalLabels:
-                opt.historicalLabels.size > 0 ? Array.from(opt.historicalLabels) : undefined,
-            }));
-
-            item.choiceMetrics = { options };
-            break;
-          }
-
-          case 'YES_NO': {
-            let yesCount = 0;
-            let noCount = 0;
-
-            for (const ans of currentTypeAnswers) {
-              if (!currentDistinctRespondents.has(ans.responseId)) continue;
-
-              if (ans.booleanValue === true) {
-                yesCount++;
-              } else if (ans.booleanValue === false) {
-                noCount++;
-              } else if (ans.textValue) {
-                const val = ans.textValue.trim().toLowerCase();
-                if (val === 'yes' || val === 'true') {
-                  yesCount++;
-                } else if (val === 'no' || val === 'false') {
-                  noCount++;
-                }
-              }
-            }
-
-            const answeredYesNo = yesCount + noCount;
-            item.yesNoMetrics = {
-              yesCount,
-              noCount,
-              yesPercentage:
-                answeredYesNo > 0 ? Math.round((yesCount / answeredYesNo) * 10000) / 100 : 0,
-              noPercentage:
-                answeredYesNo > 0 ? Math.round((noCount / answeredYesNo) * 10000) / 100 : 0,
-            };
-            break;
-          }
-        }
-
-        questionAnalyticsList.push(item);
-      }
+      const aggData: QuestionAggData =
+        questions.length === 0
+          ? { titlesByQuestion: new Map(), versionsByQuestion: new Map() }
+          : !this.prisma.isInMemory
+            ? await this.aggregateQuestionMetricsInPostgres(
+                tx,
+                companyId,
+                targetFormId,
+                effectiveStart,
+                effectiveEnd
+              )
+            : await this.aggregateQuestionMetricsInMemory(tx, responseWhere, questions);
+
+      const questionAnalyticsList: QuestionAnalyticsItem[] = questions.map((q) =>
+        this.buildQuestionAnalyticsItem(q, aggData, totalResponses)
+      );
 
       return {
         formId: form.id,
@@ -2036,6 +1393,1005 @@ export class AnalyticsService {
         questions: questionAnalyticsList,
       };
     });
+  }
+
+  private getOrCreateVersionBucket(
+    versionsByQuestion: Map<string, Map<string, QuestionVersionAggBucket>>,
+    questionId: string,
+    version: number | null,
+    questionType: QuestionType,
+    questionTitle: string | null = null,
+    validationRules: Record<string, unknown> | null = null
+  ): QuestionVersionAggBucket {
+    let qVersions = versionsByQuestion.get(questionId);
+    if (!qVersions) {
+      qVersions = new Map();
+      versionsByQuestion.set(questionId, qVersions);
+    }
+    const vKey = `${version ?? 'legacy'}_${questionType}`;
+    let bucket = qVersions.get(vKey);
+    if (!bucket) {
+      bucket = {
+        version,
+        questionType,
+        questionTitle,
+        validationRules,
+        textAnswersCount: 0,
+        textTotalLength: 0,
+        yesCount: 0,
+        noCount: 0,
+        ratingScalesMap: new Map(),
+        choiceCountsMap: new Map(),
+        choiceRespondents: 0,
+      };
+      qVersions.set(vKey, bucket);
+    }
+    return bucket;
+  }
+
+  private addScaleScoreToMap(
+    scalesMap: Map<string, QuestionVersionScaleAgg>,
+    minRating: number,
+    maxRating: number,
+    score: number,
+    count: number,
+    sum: number
+  ): void {
+    const scaleKey = `${minRating}-${maxRating}`;
+    let entry = scalesMap.get(scaleKey);
+    if (!entry) {
+      const distMap = new Map<number, number>();
+      for (let r = minRating; r <= maxRating; r++) distMap.set(r, 0);
+      entry = { minRating, maxRating, count: 0, sum: 0, distMap };
+      scalesMap.set(scaleKey, entry);
+    }
+    entry.count += count;
+    entry.sum += sum;
+    entry.distMap.set(score, (entry.distMap.get(score) || 0) + count);
+  }
+
+  private addChoiceCountToMap(
+    choiceCountsMap: Map<string, Map<string | null, number>>,
+    optionValue: string,
+    optionLabel: string | null,
+    count: number
+  ): void {
+    let labelMap = choiceCountsMap.get(optionValue);
+    if (!labelMap) {
+      labelMap = new Map();
+      choiceCountsMap.set(optionValue, labelMap);
+    }
+    labelMap.set(optionLabel, (labelMap.get(optionLabel) || 0) + count);
+  }
+
+  /**
+   * Production PostgreSQL aggregation path for question analytics.
+   * Executes parameterized SQL aggregations inside the tenant transaction without fetching raw answer rows.
+   */
+  private async aggregateQuestionMetricsInPostgres(
+    tx: PrismaService,
+    companyId: string,
+    formId: string,
+    effectiveStart: Date,
+    effectiveEnd: Date
+  ): Promise<QuestionAggData> {
+    const titlesByQuestion = new Map<string, Set<string>>();
+    const versionsByQuestion = new Map<string, Map<string, QuestionVersionAggBucket>>();
+
+    // 1. Version summary + historical titles + text + yes/no metrics (deduped deterministically per questionId, responseId)
+    const summaryRows = await (tx as any).$queryRaw<any[]>`
+      WITH deduped_answers AS (
+        SELECT DISTINCT ON (a."questionId", a."responseId")
+          a."id",
+          a."responseId",
+          a."questionId",
+          a."questionTitle",
+          COALESCE(NULLIF(a."questionType", ''), q."questionType") AS "histType",
+          a."questionVersionSnapshot",
+          a."validationRulesSnapshot",
+          a."textValue",
+          a."booleanValue",
+          a."createdAt"
+        FROM "FeedbackAnswer" a
+        JOIN "FeedbackResponse" r ON r.id = a."responseId"
+        JOIN "FormQuestion" q ON q.id = a."questionId"
+        WHERE r."companyId" = ${companyId}::uuid
+          AND r."formId" = ${formId}::uuid
+          AND q."formId" = ${formId}::uuid
+          AND r."submittedAt" >= ${effectiveStart}
+          AND r."submittedAt" <= ${effectiveEnd}
+        ORDER BY a."questionId", a."responseId", a."createdAt" ASC, a."id" ASC
+      )
+      SELECT
+        d."questionId",
+        d."questionVersionSnapshot",
+        d."histType",
+        (ARRAY_AGG(BTRIM(d."questionTitle", E' \t\r\n') ORDER BY d."createdAt" ASC, d."id" ASC)
+          FILTER (WHERE d."questionTitle" IS NOT NULL AND BTRIM(d."questionTitle", E' \t\r\n') <> ''))[1] AS "sampleTitle",
+        (ARRAY_AGG(d."validationRulesSnapshot" ORDER BY d."createdAt" ASC, d."id" ASC)
+          FILTER (WHERE d."validationRulesSnapshot" IS NOT NULL))[1] AS "sampleRules",
+        ARRAY_AGG(DISTINCT BTRIM(d."questionTitle", E' \t\r\n'))
+          FILTER (WHERE d."questionTitle" IS NOT NULL AND BTRIM(d."questionTitle", E' \t\r\n') <> '') AS "distinctTitles",
+        COUNT(*) FILTER (
+          WHERE d."histType" IN ('SHORT_TEXT', 'LONG_TEXT')
+            AND d."textValue" IS NOT NULL
+            AND BTRIM(d."textValue", E' \t\r\n') <> ''
+        )::int AS "textAnswersCount",
+        COALESCE(
+          SUM(LENGTH(BTRIM(d."textValue", E' \t\r\n'))) FILTER (
+            WHERE d."histType" IN ('SHORT_TEXT', 'LONG_TEXT')
+              AND d."textValue" IS NOT NULL
+              AND BTRIM(d."textValue", E' \t\r\n') <> ''
+          ),
+          0
+        )::float AS "textTotalLength",
+        COUNT(*) FILTER (
+          WHERE d."histType" = 'YES_NO'
+            AND (
+              d."booleanValue" = true
+              OR (d."booleanValue" IS NULL AND LOWER(BTRIM(COALESCE(d."textValue", ''), E' \t\r\n')) IN ('yes', 'true'))
+            )
+        )::int AS "yesCount",
+        COUNT(*) FILTER (
+          WHERE d."histType" = 'YES_NO'
+            AND (
+              d."booleanValue" = false
+              OR (d."booleanValue" IS NULL AND LOWER(BTRIM(COALESCE(d."textValue", ''), E' \t\r\n')) IN ('no', 'false'))
+            )
+        )::int AS "noCount"
+      FROM deduped_answers d
+      GROUP BY d."questionId", d."questionVersionSnapshot", d."histType"
+      ORDER BY d."questionId", d."questionVersionSnapshot" ASC NULLS LAST, d."histType" ASC
+    `;
+
+    if (summaryRows.length === 0) {
+      return { titlesByQuestion, versionsByQuestion };
+    }
+
+    let hasRating = false;
+    let hasSingleChoice = false;
+    let hasMultiChoice = false;
+
+    for (const row of summaryRows) {
+      const qId = String(row.questionId);
+      const histType = String(row.histType) as QuestionType;
+      const histVersion =
+        row.questionVersionSnapshot !== null && row.questionVersionSnapshot !== undefined
+          ? Number(row.questionVersionSnapshot)
+          : null;
+
+      if (['RATING', 'CSAT', 'NPS', 'LIKERT_SCALE'].includes(histType)) hasRating = true;
+      if (histType === 'SINGLE_CHOICE') hasSingleChoice = true;
+      if (histType === 'MULTIPLE_CHOICE') hasMultiChoice = true;
+
+      if (Array.isArray(row.distinctTitles)) {
+        let titleSet = titlesByQuestion.get(qId);
+        if (!titleSet) {
+          titleSet = new Set();
+          titlesByQuestion.set(qId, titleSet);
+        }
+        for (const t of row.distinctTitles) {
+          if (typeof t === 'string' && t.trim() !== '') {
+            titleSet.add(t.trim());
+          }
+        }
+      }
+
+      const bucket = this.getOrCreateVersionBucket(
+        versionsByQuestion,
+        qId,
+        histVersion,
+        histType,
+        row.sampleTitle ? String(row.sampleTitle) : null,
+        row.sampleRules && typeof row.sampleRules === 'object' ? row.sampleRules : null
+      );
+      bucket.textAnswersCount = Number(row.textAnswersCount) || 0;
+      bucket.textTotalLength = Number(row.textTotalLength) || 0;
+      bucket.yesCount = Number(row.yesCount) || 0;
+      bucket.noCount = Number(row.noCount) || 0;
+    }
+
+    // 2. Rating scale and score distribution aggregation
+    if (hasRating) {
+      const ratingRows = await (tx as any).$queryRaw<any[]>`
+        WITH deduped_answers AS (
+          SELECT DISTINCT ON (a."questionId", a."responseId")
+            a."questionId",
+            COALESCE(NULLIF(a."questionType", ''), q."questionType") AS "histType",
+            a."questionVersionSnapshot",
+            a."validationRulesSnapshot",
+            a."numberValue"
+          FROM "FeedbackAnswer" a
+          JOIN "FeedbackResponse" r ON r.id = a."responseId"
+          JOIN "FormQuestion" q ON q.id = a."questionId"
+          WHERE r."companyId" = ${companyId}::uuid
+            AND r."formId" = ${formId}::uuid
+            AND q."formId" = ${formId}::uuid
+            AND r."submittedAt" >= ${effectiveStart}
+            AND r."submittedAt" <= ${effectiveEnd}
+          ORDER BY a."questionId", a."responseId", a."createdAt" ASC, a."id" ASC
+        ),
+        rating_extracted AS (
+          SELECT
+            d."questionId",
+            d."questionVersionSnapshot",
+            d."histType",
+            d."numberValue",
+            CASE
+              WHEN d."validationRulesSnapshot" IS NOT NULL
+                   AND jsonb_typeof(d."validationRulesSnapshot") = 'object'
+                   AND jsonb_typeof(d."validationRulesSnapshot"->'maxRating') = 'number'
+                   AND jsonb_typeof(d."validationRulesSnapshot"->'minRating') = 'number'
+                   AND ABS((d."validationRulesSnapshot"->>'minRating')::numeric) <= 10000
+                   AND ABS((d."validationRulesSnapshot"->>'maxRating')::numeric) <= 10000
+                   AND (d."validationRulesSnapshot"->>'minRating')::numeric < (d."validationRulesSnapshot"->>'maxRating')::numeric
+                THEN ((d."validationRulesSnapshot"->>'minRating')::numeric)::int
+              WHEN d."validationRulesSnapshot" IS NOT NULL
+                   AND jsonb_typeof(d."validationRulesSnapshot") = 'object'
+                   AND jsonb_typeof(d."validationRulesSnapshot"->'maxRating') = 'number'
+                   AND (d."validationRulesSnapshot"->'minRating' IS NULL OR jsonb_typeof(d."validationRulesSnapshot"->'minRating') = 'null')
+                   AND ABS((d."validationRulesSnapshot"->>'maxRating')::numeric) <= 10000
+                   AND (d."validationRulesSnapshot"->>'maxRating')::numeric > 1
+                THEN 1
+              ELSE NULL
+            END AS "minRating",
+            CASE
+              WHEN d."validationRulesSnapshot" IS NOT NULL
+                   AND jsonb_typeof(d."validationRulesSnapshot") = 'object'
+                   AND jsonb_typeof(d."validationRulesSnapshot"->'maxRating') = 'number'
+                   AND ABS((d."validationRulesSnapshot"->>'maxRating')::numeric) <= 10000
+                   AND (
+                     (jsonb_typeof(d."validationRulesSnapshot"->'minRating') = 'number'
+                      AND ABS((d."validationRulesSnapshot"->>'minRating')::numeric) <= 10000
+                      AND (d."validationRulesSnapshot"->>'minRating')::numeric < (d."validationRulesSnapshot"->>'maxRating')::numeric)
+                     OR
+                     ((d."validationRulesSnapshot"->'minRating' IS NULL OR jsonb_typeof(d."validationRulesSnapshot"->'minRating') = 'null')
+                      AND (d."validationRulesSnapshot"->>'maxRating')::numeric > 1)
+                   )
+                THEN ((d."validationRulesSnapshot"->>'maxRating')::numeric)::int
+              ELSE NULL
+            END AS "maxRating"
+          FROM deduped_answers d
+          WHERE d."histType" IN ('RATING', 'CSAT', 'NPS', 'LIKERT_SCALE')
+        )
+        SELECT
+          r."questionId",
+          r."questionVersionSnapshot",
+          r."histType",
+          r."minRating",
+          r."maxRating",
+          ROUND(r."numberValue")::int AS score,
+          COUNT(*)::int AS count,
+          SUM(r."numberValue")::float AS sum
+        FROM rating_extracted r
+        WHERE r."minRating" IS NOT NULL
+          AND r."maxRating" IS NOT NULL
+          AND CASE
+            WHEN r."numberValue" IS NOT NULL
+                 AND r."numberValue"::text NOT IN ('NaN', 'Infinity', '-Infinity')
+                 AND r."numberValue" >= r."minRating"
+                 AND r."numberValue" <= r."maxRating"
+                 AND ABS(r."numberValue" - ROUND(r."numberValue")) < 0.001
+            THEN true
+            ELSE false
+          END
+        GROUP BY 1, 2, 3, 4, 5, 6
+        ORDER BY 1, 2 ASC NULLS LAST, 3, 4, 5, 6
+      `;
+
+      for (const row of ratingRows) {
+        const qId = String(row.questionId);
+        const histType = String(row.histType) as QuestionType;
+        const histVersion =
+          row.questionVersionSnapshot !== null && row.questionVersionSnapshot !== undefined
+            ? Number(row.questionVersionSnapshot)
+            : null;
+        const bucket = this.getOrCreateVersionBucket(
+          versionsByQuestion,
+          qId,
+          histVersion,
+          histType
+        );
+        this.addScaleScoreToMap(
+          bucket.ratingScalesMap,
+          Number(row.minRating),
+          Number(row.maxRating),
+          Number(row.score),
+          Number(row.count) || 0,
+          Number(row.sum) || 0
+        );
+      }
+    }
+
+    // 3. Single-choice aggregation
+    if (hasSingleChoice) {
+      const singleChoiceRows = await (tx as any).$queryRaw<any[]>`
+        WITH deduped_answers AS (
+          SELECT DISTINCT ON (a."questionId", a."responseId")
+            a."questionId",
+            COALESCE(NULLIF(a."questionType", ''), q."questionType") AS "histType",
+            a."questionVersionSnapshot",
+            a."selectedOptionValue",
+            a."selectedOptionLabel",
+            a."textValue"
+          FROM "FeedbackAnswer" a
+          JOIN "FeedbackResponse" r ON r.id = a."responseId"
+          JOIN "FormQuestion" q ON q.id = a."questionId"
+          WHERE r."companyId" = ${companyId}::uuid
+            AND r."formId" = ${formId}::uuid
+            AND q."formId" = ${formId}::uuid
+            AND r."submittedAt" >= ${effectiveStart}
+            AND r."submittedAt" <= ${effectiveEnd}
+          ORDER BY a."questionId", a."responseId", a."createdAt" ASC, a."id" ASC
+        )
+        SELECT
+          d."questionId",
+          d."questionVersionSnapshot",
+          d."histType",
+          COALESCE(NULLIF(d."selectedOptionValue", ''), NULLIF(BTRIM(d."textValue", E' \t\r\n'), '')) AS "optionValue",
+          NULLIF(d."selectedOptionLabel", '') AS "optionLabel",
+          COUNT(*)::int AS count
+        FROM deduped_answers d
+        WHERE d."histType" = 'SINGLE_CHOICE'
+          AND COALESCE(NULLIF(d."selectedOptionValue", ''), NULLIF(BTRIM(d."textValue", E' \t\r\n'), '')) IS NOT NULL
+        GROUP BY 1, 2, 3, 4, 5
+        ORDER BY 1, 2 ASC NULLS LAST, 3, 4, 5 NULLS FIRST
+      `;
+
+      for (const row of singleChoiceRows) {
+        const qId = String(row.questionId);
+        const histType = String(row.histType) as QuestionType;
+        const histVersion =
+          row.questionVersionSnapshot !== null && row.questionVersionSnapshot !== undefined
+            ? Number(row.questionVersionSnapshot)
+            : null;
+        const bucket = this.getOrCreateVersionBucket(
+          versionsByQuestion,
+          qId,
+          histVersion,
+          histType
+        );
+        const count = Number(row.count) || 0;
+        const optVal = String(row.optionValue);
+        const optLabel = row.optionLabel ? String(row.optionLabel) : null;
+        this.addChoiceCountToMap(bucket.choiceCountsMap, optVal, optLabel, count);
+        bucket.choiceRespondents += count;
+      }
+    }
+
+    // 4. Multiple-choice safe JSONB flattening + per-respondent deduplication + distinct respondent counts
+    if (hasMultiChoice) {
+      const multiChoiceRows = await (tx as any).$queryRaw<any[]>`
+        WITH deduped_answers AS (
+          SELECT DISTINCT ON (a."questionId", a."responseId")
+            a."questionId",
+            a."responseId",
+            COALESCE(NULLIF(a."questionType", ''), q."questionType") AS "histType",
+            a."questionVersionSnapshot",
+            a."selectedOptions",
+            a."jsonValue",
+            a."textValue"
+          FROM "FeedbackAnswer" a
+          JOIN "FeedbackResponse" r ON r.id = a."responseId"
+          JOIN "FormQuestion" q ON q.id = a."questionId"
+          WHERE r."companyId" = ${companyId}::uuid
+            AND r."formId" = ${formId}::uuid
+            AND q."formId" = ${formId}::uuid
+            AND r."submittedAt" >= ${effectiveStart}
+            AND r."submittedAt" <= ${effectiveEnd}
+          ORDER BY a."questionId", a."responseId", a."createdAt" ASC, a."id" ASC
+        ),
+        mc_json_elements AS (
+          SELECT
+            d."questionId",
+            d."questionVersionSnapshot",
+            d."histType",
+            d."responseId",
+            e.ord,
+            CASE
+              WHEN jsonb_typeof(e.elem) = 'string'
+                THEN NULLIF(BTRIM(e.elem #>> '{}', E' \t\r\n'), '')
+              WHEN jsonb_typeof(e.elem) = 'object' AND jsonb_typeof(e.elem->'value') = 'string'
+                THEN NULLIF(BTRIM(e.elem->>'value', E' \t\r\n'), '')
+              ELSE NULL
+            END AS "optionValue",
+            CASE
+              WHEN jsonb_typeof(e.elem) = 'string'
+                THEN NULLIF(BTRIM(e.elem #>> '{}', E' \t\r\n'), '')
+              WHEN jsonb_typeof(e.elem) = 'object' AND jsonb_typeof(e.elem->'label') = 'string'
+                THEN NULLIF(BTRIM(e.elem->>'label', E' \t\r\n'), '')
+              ELSE NULL
+            END AS "optionLabel"
+          FROM deduped_answers d
+          CROSS JOIN LATERAL jsonb_array_elements(
+            CASE
+              WHEN d."selectedOptions" IS NOT NULL
+                   AND jsonb_typeof(d."selectedOptions") = 'array'
+                   AND jsonb_array_length(d."selectedOptions") > 0
+                THEN d."selectedOptions"
+              WHEN d."jsonValue" IS NOT NULL
+                   AND jsonb_typeof(d."jsonValue") = 'array'
+                   AND jsonb_array_length(d."jsonValue") > 0
+                THEN d."jsonValue"
+              ELSE '[]'::jsonb
+            END
+          ) WITH ORDINALITY AS e(elem, ord)
+          WHERE d."histType" = 'MULTIPLE_CHOICE'
+        ),
+        mc_text_elements AS (
+          SELECT
+            d."questionId",
+            d."questionVersionSnapshot",
+            d."histType",
+            d."responseId",
+            t.ord,
+            NULLIF(BTRIM(t.part, E' \t\r\n'), '') AS "optionValue",
+            NULLIF(BTRIM(t.part, E' \t\r\n'), '') AS "optionLabel"
+          FROM deduped_answers d
+          CROSS JOIN LATERAL unnest(string_to_array(d."textValue", ',')) WITH ORDINALITY AS t(part, ord)
+          WHERE d."histType" = 'MULTIPLE_CHOICE'
+            AND NOT (
+              d."selectedOptions" IS NOT NULL
+              AND jsonb_typeof(d."selectedOptions") = 'array'
+              AND jsonb_array_length(d."selectedOptions") > 0
+            )
+            AND NOT (
+              d."jsonValue" IS NOT NULL
+              AND jsonb_typeof(d."jsonValue") = 'array'
+              AND jsonb_array_length(d."jsonValue") > 0
+            )
+            AND d."textValue" IS NOT NULL
+            AND BTRIM(d."textValue", E' \t\r\n') <> ''
+        ),
+        mc_deduped_per_respondent AS (
+          SELECT DISTINCT ON ("questionId", "responseId", "optionValue")
+            "questionId",
+            "questionVersionSnapshot",
+            "histType",
+            "responseId",
+            "optionValue",
+            "optionLabel"
+          FROM (
+            SELECT * FROM mc_json_elements WHERE "optionValue" IS NOT NULL
+            UNION ALL
+            SELECT * FROM mc_text_elements WHERE "optionValue" IS NOT NULL
+          ) combined
+          ORDER BY "questionId", "responseId", "optionValue", ord ASC
+        )
+        SELECT
+          "questionId",
+          "questionVersionSnapshot",
+          "histType",
+          "optionValue",
+          "optionLabel",
+          COUNT(*)::int AS count,
+          COUNT(DISTINCT "responseId")::int AS "distinctRespondents"
+        FROM mc_deduped_per_respondent
+        GROUP BY GROUPING SETS (
+          ("questionId", "questionVersionSnapshot", "histType", "optionValue", "optionLabel"),
+          ("questionId", "questionVersionSnapshot", "histType")
+        )
+        ORDER BY 1, 2 ASC NULLS LAST, 3, 4 NULLS FIRST, 5 NULLS FIRST
+      `;
+
+      for (const row of multiChoiceRows) {
+        const qId = String(row.questionId);
+        const histType = String(row.histType) as QuestionType;
+        const histVersion =
+          row.questionVersionSnapshot !== null && row.questionVersionSnapshot !== undefined
+            ? Number(row.questionVersionSnapshot)
+            : null;
+        const bucket = this.getOrCreateVersionBucket(
+          versionsByQuestion,
+          qId,
+          histVersion,
+          histType
+        );
+        if (row.optionValue === null || row.optionValue === undefined) {
+          bucket.choiceRespondents = Number(row.distinctRespondents) || 0;
+        } else {
+          const optVal = String(row.optionValue);
+          const optLabel = row.optionLabel ? String(row.optionLabel) : null;
+          const count = Number(row.count) || 0;
+          this.addChoiceCountToMap(bucket.choiceCountsMap, optVal, optLabel, count);
+        }
+      }
+    }
+
+    return { titlesByQuestion, versionsByQuestion };
+  }
+
+  private extractNormalizedMultiChoiceSelections(ans: {
+    selectedOptions?: unknown;
+    jsonValue?: unknown;
+    textValue?: string | null;
+  }): Array<{ label: string | null; value: string }> {
+    const rawArray =
+      Array.isArray(ans.selectedOptions) && ans.selectedOptions.length > 0
+        ? ans.selectedOptions
+        : Array.isArray(ans.jsonValue) && ans.jsonValue.length > 0
+          ? ans.jsonValue
+          : null;
+
+    const extracted: Array<{ label: string | null; value: string }> = [];
+    if (rawArray) {
+      for (const it of rawArray) {
+        if (typeof it === 'string') {
+          const v = it.trim();
+          if (v !== '') extracted.push({ label: v, value: v });
+        } else if (it && typeof it === 'object' && !Array.isArray(it)) {
+          const rawVal = (it as any).value;
+          const rawLbl = (it as any).label;
+          if (typeof rawVal === 'string' && rawVal.trim() !== '') {
+            const val = rawVal.trim();
+            const lbl =
+              typeof rawLbl === 'string' && rawLbl.trim() !== '' ? rawLbl.trim() : null;
+            extracted.push({ label: lbl, value: val });
+          }
+        }
+      }
+    } else if (typeof ans.textValue === 'string' && ans.textValue.trim() !== '') {
+      for (const part of ans.textValue.split(',')) {
+        const v = part.trim();
+        if (v !== '') extracted.push({ label: v, value: v });
+      }
+    }
+
+    const seen = new Set<string>();
+    const deduped: Array<{ label: string | null; value: string }> = [];
+    for (const item of extracted) {
+      if (!seen.has(item.value)) {
+        seen.add(item.value);
+        deduped.push(item);
+      }
+    }
+    return deduped;
+  }
+
+  /**
+   * In-memory fallback for Vitest unit tests when PostgreSQL is unavailable.
+   * Mirrors the exact deduplication, version grouping, and JSONB sanitization rules of the SQL path.
+   */
+  private async aggregateQuestionMetricsInMemory(
+    tx: PrismaService,
+    responseWhere: any,
+    questions: any[]
+  ): Promise<QuestionAggData> {
+    const titlesByQuestion = new Map<string, Set<string>>();
+    const versionsByQuestion = new Map<string, Map<string, QuestionVersionAggBucket>>();
+
+    const questionMap = new Map<string, any>(questions.map((q) => [q.id, q]));
+
+    const answers = await tx.feedbackAnswer.findMany({
+      where: {
+        response: responseWhere,
+      },
+      select: {
+        id: true,
+        responseId: true,
+        questionId: true,
+        questionTitle: true,
+        questionType: true,
+        questionVersionSnapshot: true,
+        validationRulesSnapshot: true,
+        selectedOptionLabel: true,
+        selectedOptionValue: true,
+        selectedOptions: true,
+        textValue: true,
+        numberValue: true,
+        booleanValue: true,
+        jsonValue: true,
+        createdAt: true,
+      },
+    });
+
+    // Deterministic ordering matching SQL: questionId, responseId, createdAt ASC, id ASC
+    const sortedAnswers = [...answers].sort((a: any, b: any) => {
+      const qCmp = String(a.questionId).localeCompare(String(b.questionId));
+      if (qCmp !== 0) return qCmp;
+      const rCmp = String(a.responseId).localeCompare(String(b.responseId));
+      if (rCmp !== 0) return rCmp;
+      const tA = a.createdAt ? new Date(a.createdAt).getTime() : 0;
+      const tB = b.createdAt ? new Date(b.createdAt).getTime() : 0;
+      if (tA !== tB) return tA - tB;
+      return String(a.id).localeCompare(String(b.id));
+    });
+
+    const seenPair = new Set<string>();
+
+    for (const ans of sortedAnswers) {
+      const q = questionMap.get(ans.questionId);
+      if (!q) continue;
+
+      const pairKey = `${ans.questionId}:${ans.responseId}`;
+      if (seenPair.has(pairKey)) continue;
+      seenPair.add(pairKey);
+
+      const histType = ((ans.questionType && String(ans.questionType).trim()) ||
+        q.questionType) as QuestionType;
+      const histVersion = ans.questionVersionSnapshot ?? null;
+
+      if (ans.questionTitle && typeof ans.questionTitle === 'string' && ans.questionTitle.trim() !== '') {
+        let titleSet = titlesByQuestion.get(q.id);
+        if (!titleSet) {
+          titleSet = new Set();
+          titlesByQuestion.set(q.id, titleSet);
+        }
+        titleSet.add(ans.questionTitle.trim());
+      }
+
+      const snapshotRules =
+        ans.validationRulesSnapshot &&
+        typeof ans.validationRulesSnapshot === 'object' &&
+        !Array.isArray(ans.validationRulesSnapshot)
+          ? (ans.validationRulesSnapshot as Record<string, unknown>)
+          : null;
+
+      const bucket = this.getOrCreateVersionBucket(
+        versionsByQuestion,
+        q.id,
+        histVersion,
+        histType,
+        ans.questionTitle && ans.questionTitle.trim() !== '' ? ans.questionTitle.trim() : null,
+        snapshotRules
+      );
+
+      if (!bucket.questionTitle && ans.questionTitle && ans.questionTitle.trim() !== '') {
+        bucket.questionTitle = ans.questionTitle.trim();
+      }
+      if (!bucket.validationRules && snapshotRules) {
+        bucket.validationRules = snapshotRules;
+      }
+
+      if (histType === 'SHORT_TEXT' || histType === 'LONG_TEXT') {
+        if (typeof ans.textValue === 'string' && ans.textValue.trim() !== '') {
+          bucket.textAnswersCount++;
+          bucket.textTotalLength += ans.textValue.trim().length;
+        }
+      } else if (['RATING', 'CSAT', 'NPS', 'LIKERT_SCALE'].includes(histType)) {
+        const sc = this.resolveAnswerRatingScale(ans);
+        if (sc.verified && this.isValidRatingValue(ans.numberValue, sc.minRating, sc.maxRating)) {
+          this.addScaleScoreToMap(
+            bucket.ratingScalesMap,
+            sc.minRating,
+            sc.maxRating,
+            Math.round(ans.numberValue!),
+            1,
+            ans.numberValue!
+          );
+        }
+      } else if (histType === 'SINGLE_CHOICE') {
+        const optVal =
+          (typeof ans.selectedOptionValue === 'string' && ans.selectedOptionValue !== ''
+            ? ans.selectedOptionValue
+            : null) ||
+          (typeof ans.textValue === 'string' && ans.textValue.trim() !== ''
+            ? ans.textValue.trim()
+            : null);
+        if (optVal) {
+          const optLabel =
+            typeof ans.selectedOptionLabel === 'string' && ans.selectedOptionLabel !== ''
+              ? ans.selectedOptionLabel
+              : null;
+          this.addChoiceCountToMap(bucket.choiceCountsMap, optVal, optLabel, 1);
+          bucket.choiceRespondents++;
+        }
+      } else if (histType === 'MULTIPLE_CHOICE') {
+        const selections = this.extractNormalizedMultiChoiceSelections(ans);
+        if (selections.length > 0) {
+          bucket.choiceRespondents++;
+          for (const sel of selections) {
+            this.addChoiceCountToMap(bucket.choiceCountsMap, sel.value, sel.label, 1);
+          }
+        }
+      } else if (histType === 'YES_NO') {
+        if (ans.booleanValue === true) {
+          bucket.yesCount++;
+        } else if (ans.booleanValue === false) {
+          bucket.noCount++;
+        } else if (typeof ans.textValue === 'string') {
+          const val = ans.textValue.trim().toLowerCase();
+          if (val === 'yes' || val === 'true') {
+            bucket.yesCount++;
+          } else if (val === 'no' || val === 'false') {
+            bucket.noCount++;
+          }
+        }
+      }
+    }
+
+    return { titlesByQuestion, versionsByQuestion };
+  }
+
+  private buildRatingScalesArray(scalesMap: Map<string, QuestionVersionScaleAgg>): RatingScaleBreakdown[] {
+    return Array.from(scalesMap.values()).map((s) => {
+      const avg = s.count > 0 ? Math.round((s.sum / s.count) * 100) / 100 : 0;
+      const distribution: RatingScoreDistribution[] = [];
+      for (let r = s.minRating; r <= s.maxRating; r++) {
+        const cnt = s.distMap.get(r) || 0;
+        const pct = s.count > 0 ? Math.round((cnt / s.count) * 10000) / 100 : 0;
+        distribution.push({ rating: r, count: cnt, percentage: pct });
+      }
+      return {
+        minRating: s.minRating,
+        maxRating: s.maxRating,
+        averageRating: avg,
+        count: s.count,
+        distribution,
+      };
+    });
+  }
+
+  private buildZeroRatingMetrics(
+    questionType: QuestionType,
+    rules: any
+  ): { averageRating: number; scale: { minRating: number; maxRating: number }; distribution: RatingScoreDistribution[] } {
+    const qMin = typeof rules?.minRating === 'number' ? rules.minRating : questionType === 'NPS' ? 0 : 1;
+    const qMax = typeof rules?.maxRating === 'number' ? rules.maxRating : questionType === 'NPS' ? 10 : 5;
+    const distribution: RatingScoreDistribution[] = [];
+    for (let r = qMin; r <= qMax; r++) {
+      distribution.push({ rating: r, count: 0, percentage: 0 });
+    }
+    return {
+      averageRating: 0,
+      scale: { minRating: qMin, maxRating: qMax },
+      distribution,
+    };
+  }
+
+  private buildChoiceOptionsFromAgg(
+    qOptions: any[] | undefined,
+    choiceCountsMap: Map<string, Map<string | null, number>>,
+    denominator: number
+  ): ChoiceOptionAnalytics[] {
+    const optionsMap = new Map<
+      string,
+      { label: string; value: string; count: number; historicalLabels: Set<string> }
+    >();
+
+    if (qOptions && Array.isArray(qOptions)) {
+      for (const opt of qOptions) {
+        optionsMap.set(opt.value, {
+          label: opt.label,
+          value: opt.value,
+          count: 0,
+          historicalLabels: new Set(),
+        });
+      }
+    }
+
+    for (const [optVal, labelCounts] of choiceCountsMap.entries()) {
+      if (!optionsMap.has(optVal)) {
+        let fallbackLabel = optVal;
+        for (const lbl of labelCounts.keys()) {
+          if (lbl) {
+            fallbackLabel = lbl;
+            break;
+          }
+        }
+        optionsMap.set(optVal, {
+          label: fallbackLabel,
+          value: optVal,
+          count: 0,
+          historicalLabels: new Set(),
+        });
+      }
+      const entry = optionsMap.get(optVal)!;
+      for (const [lbl, cnt] of labelCounts.entries()) {
+        entry.count += cnt;
+        if (lbl && lbl !== entry.label) {
+          entry.historicalLabels.add(lbl);
+        }
+      }
+    }
+
+    return Array.from(optionsMap.values()).map((opt) => ({
+      label: opt.label,
+      value: opt.value,
+      count: opt.count,
+      percentage: denominator > 0 ? Math.round((opt.count / denominator) * 10000) / 100 : 0,
+      historicalLabels:
+        opt.historicalLabels.size > 0 ? Array.from(opt.historicalLabels) : undefined,
+    }));
+  }
+
+  private buildQuestionAnalyticsItem(
+    q: any,
+    aggData: QuestionAggData,
+    totalResponses: number
+  ): QuestionAnalyticsItem {
+    const titlesSet = aggData.titlesByQuestion.get(q.id);
+    const historicalTitles = titlesSet
+      ? Array.from(titlesSet).filter((t) => t !== q.title)
+      : [];
+
+    const versionBucketsMap = aggData.versionsByQuestion.get(q.id);
+    const versionBuckets = versionBucketsMap ? Array.from(versionBucketsMap.values()) : [];
+
+    // 1. Build isolated historical version breakdown
+    const versions: QuestionVersionAnalytics[] = versionBuckets.map((bucket) => {
+      const histType = bucket.questionType;
+      let answered = 0;
+
+      const vItem: QuestionVersionAnalytics = {
+        version: bucket.version,
+        questionType: histType,
+        questionTitle: bucket.questionTitle || q.title,
+        validationRules: bucket.validationRules,
+        totalAnswers: 0,
+        answeredRespondents: 0,
+      };
+
+      if (histType === 'SHORT_TEXT' || histType === 'LONG_TEXT') {
+        answered = bucket.textAnswersCount;
+        vItem.textMetrics = {
+          textAnswersCount: answered,
+          averageLength:
+            answered > 0 ? Math.round((bucket.textTotalLength / answered) * 10) / 10 : 0,
+        };
+      } else if (['RATING', 'CSAT', 'NPS', 'LIKERT_SCALE'].includes(histType)) {
+        const vRatingScalesList = this.buildRatingScalesArray(bucket.ratingScalesMap);
+        answered = vRatingScalesList.reduce((acc, s) => acc + s.count, 0);
+        if (vRatingScalesList.length > 0) {
+          vItem.ratingScales = vRatingScalesList;
+        }
+        if (vRatingScalesList.length === 1) {
+          const single = vRatingScalesList[0];
+          vItem.ratingMetrics = {
+            averageRating: single.averageRating,
+            scale: { minRating: single.minRating, maxRating: single.maxRating },
+            distribution: single.distribution,
+          };
+        } else if (vRatingScalesList.length === 0) {
+          vItem.ratingMetrics = this.buildZeroRatingMetrics(histType, bucket.validationRules);
+        }
+      } else if (histType === 'SINGLE_CHOICE' || histType === 'MULTIPLE_CHOICE') {
+        answered = bucket.choiceRespondents;
+        vItem.choiceMetrics = {
+          options: this.buildChoiceOptionsFromAgg(q.options, bucket.choiceCountsMap, answered),
+        };
+      } else if (histType === 'YES_NO') {
+        answered = bucket.yesCount + bucket.noCount;
+        vItem.yesNoMetrics = {
+          yesCount: bucket.yesCount,
+          noCount: bucket.noCount,
+          yesPercentage:
+            answered > 0 ? Math.round((bucket.yesCount / answered) * 10000) / 100 : 0,
+          noPercentage:
+            answered > 0 ? Math.round((bucket.noCount / answered) * 10000) / 100 : 0,
+        };
+      }
+
+      vItem.totalAnswers = answered;
+      vItem.answeredRespondents = answered;
+      return vItem;
+    });
+
+    // 2. Build top-level summary strictly isolated to answers matching current q.questionType
+    const currentTypeBuckets = versionBuckets.filter((b) => b.questionType === q.questionType);
+    let totalAnswers = 0;
+
+    const item: QuestionAnalyticsItem = {
+      questionId: q.id,
+      questionTitle: q.title,
+      historicalTitles: historicalTitles.length > 0 ? historicalTitles : undefined,
+      questionType: q.questionType as QuestionType,
+      isRequired: q.isRequired,
+      orderIndex: q.orderIndex,
+      totalAnswers: 0,
+      responseRate: 0,
+      versions: versions.length > 0 ? versions : undefined,
+    };
+
+    switch (q.questionType) {
+      case 'SHORT_TEXT':
+      case 'LONG_TEXT': {
+        let validTextCount = 0;
+        let totalLength = 0;
+        for (const b of currentTypeBuckets) {
+          validTextCount += b.textAnswersCount;
+          totalLength += b.textTotalLength;
+        }
+        totalAnswers = validTextCount;
+        item.textMetrics = {
+          textAnswersCount: validTextCount,
+          averageLength:
+            validTextCount > 0 ? Math.round((totalLength / validTextCount) * 10) / 10 : 0,
+        };
+        break;
+      }
+
+      case 'RATING':
+      case 'CSAT':
+      case 'NPS':
+      case 'LIKERT_SCALE': {
+        const mergedScalesMap = new Map<string, QuestionVersionScaleAgg>();
+        for (const b of currentTypeBuckets) {
+          for (const s of b.ratingScalesMap.values()) {
+            for (const [score, cnt] of s.distMap.entries()) {
+              if (cnt > 0) {
+                this.addScaleScoreToMap(
+                  mergedScalesMap,
+                  s.minRating,
+                  s.maxRating,
+                  score,
+                  cnt,
+                  0
+                );
+              }
+            }
+            const target = mergedScalesMap.get(`${s.minRating}-${s.maxRating}`);
+            if (target) {
+              target.sum += s.sum;
+            }
+          }
+        }
+        const ratingScalesList = this.buildRatingScalesArray(mergedScalesMap);
+        totalAnswers = ratingScalesList.reduce((acc, s) => acc + s.count, 0);
+
+        if (ratingScalesList.length > 0) {
+          item.ratingScales = ratingScalesList;
+        }
+        if (ratingScalesList.length === 1) {
+          const single = ratingScalesList[0];
+          item.ratingMetrics = {
+            averageRating: single.averageRating,
+            scale: { minRating: single.minRating, maxRating: single.maxRating },
+            distribution: single.distribution,
+          };
+        } else if (ratingScalesList.length === 0) {
+          item.ratingMetrics = this.buildZeroRatingMetrics(
+            q.questionType as QuestionType,
+            q.validationRules
+          );
+        }
+        break;
+      }
+
+      case 'SINGLE_CHOICE':
+      case 'MULTIPLE_CHOICE': {
+        const mergedChoiceMap = new Map<string, Map<string | null, number>>();
+        let totalRespondents = 0;
+        for (const b of currentTypeBuckets) {
+          totalRespondents += b.choiceRespondents;
+          for (const [optVal, labelCounts] of b.choiceCountsMap.entries()) {
+            for (const [lbl, cnt] of labelCounts.entries()) {
+              this.addChoiceCountToMap(mergedChoiceMap, optVal, lbl, cnt);
+            }
+          }
+        }
+        totalAnswers = totalRespondents;
+        item.choiceMetrics = {
+          options: this.buildChoiceOptionsFromAgg(q.options, mergedChoiceMap, totalAnswers),
+        };
+        break;
+      }
+
+      case 'YES_NO': {
+        let yesCount = 0;
+        let noCount = 0;
+        for (const b of currentTypeBuckets) {
+          yesCount += b.yesCount;
+          noCount += b.noCount;
+        }
+        totalAnswers = yesCount + noCount;
+        item.yesNoMetrics = {
+          yesCount,
+          noCount,
+          yesPercentage:
+            totalAnswers > 0 ? Math.round((yesCount / totalAnswers) * 10000) / 100 : 0,
+          noPercentage:
+            totalAnswers > 0 ? Math.round((noCount / totalAnswers) * 10000) / 100 : 0,
+        };
+        break;
+      }
+    }
+
+    item.totalAnswers = totalAnswers;
+    item.responseRate =
+      totalResponses > 0 ? Math.round((totalAnswers / totalResponses) * 10000) / 100 : 0;
+
+    return item;
   }
 
   /**

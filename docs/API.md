@@ -218,27 +218,32 @@ Provides scale-aware rating aggregations. Because surveys may contain questions 
 
 ### 2.4 GET /analytics/questions
 
-Provides deep, type-specific analytical metrics across all 6 question types supported by FeedbackHub (`SHORT_TEXT`, `LONG_TEXT`, `RATING`, `SINGLE_CHOICE`, `MULTIPLE_CHOICE`, `YES_NO`).
+Provides deep, type-specific analytical metrics across all question types supported by FeedbackHub (`SHORT_TEXT`, `LONG_TEXT`, `RATING`, `CSAT`, `NPS`, `LIKERT_SCALE`, `SINGLE_CHOICE`, `MULTIPLE_CHOICE`, `YES_NO`). All answer aggregations are computed directly in PostgreSQL without loading raw answer rows into application memory.
 
 #### Historical Snapshots, Question Versioning & Metric Isolation
-1. **Historical Version Integrity**: Answers are evaluated against snapshots recorded at submission time (`questionType`, `questionVersionSnapshot`, `validationRulesSnapshot`, `selectedOptionLabel`, `selectedOptionValue`, `selectedOptions`), never by reinterpreting old answers through current mutable question definitions. Incompatible evolutions (e.g. `SHORT_TEXT` changed to `RATING`, `SINGLE_CHOICE` changed to `MULTIPLE_CHOICE`, or a 1-5 scale changed to 0-10) expose distinct historical `versions` entries (`QuestionVersionAnalytics`) so historical data remains uncorrupted.
-2. **Current Question Type Metric Isolation**: Top-level metrics on `QuestionAnalyticsItem` (`ratingMetrics`, `choiceMetrics`, `yesNoMetrics`, `textMetrics`) are strictly scoped to answers whose question type matches the question's current `questionType`. For example, if a question began as `SHORT_TEXT` (version 1) and was later updated to `RATING` (version 2), responses submitted during version 1 are classified under `versions[0]` and are completely excluded from the top-level `ratingMetrics`.
-3. **Comprehensive Version Metrics**: Each entry in `QuestionVersionAnalytics` provides type-appropriate analytics:
+1. **PostgreSQL Database-Side Aggregation**: Inside `withTenantContext(companyId)`, `FeedbackAnswer` records are deduplicated deterministically per `(questionId, responseId)` via `DISTINCT ON (a."questionId", a."responseId") ... ORDER BY a."createdAt" ASC, a."id" ASC` and grouped in PostgreSQL by `(questionId, questionVersionSnapshot, questionType)`, verified rating scale, and choice options.
+2. **Historical Version Integrity**: Answers are evaluated against snapshots recorded at submission time (`questionType`, `questionVersionSnapshot`, `validationRulesSnapshot`, `selectedOptionLabel`, `selectedOptionValue`, `selectedOptions`), never by reinterpreting old answers through current mutable question definitions. Incompatible evolutions (e.g. `SHORT_TEXT` changed to `RATING`, `SINGLE_CHOICE` changed to `MULTIPLE_CHOICE`, or a 1-5 scale changed to 0-10) expose distinct historical `versions` entries (`QuestionVersionAnalytics`) so historical data remains uncorrupted.
+3. **Current Question Type Metric Isolation**: Top-level metrics on `QuestionAnalyticsItem` (`ratingMetrics`, `choiceMetrics`, `yesNoMetrics`, `textMetrics`) are strictly scoped to answers whose question type matches the question's current `questionType`. For example, if a question began as `SHORT_TEXT` (version 1) and was later updated to `RATING` (version 2), responses submitted during version 1 are classified under `versions[0]` and are completely excluded from the top-level `ratingMetrics`.
+4. **Comprehensive Version Metrics**: Each entry in `QuestionVersionAnalytics` provides type-appropriate analytics:
    - `choiceMetrics`: Choice distributions and respondent-based percentages for `SINGLE_CHOICE` and `MULTIPLE_CHOICE` versions.
    - `yesNoMetrics`: `yesCount`, `noCount`, `yesPercentage`, and `noPercentage` for `YES_NO` versions.
    - `textMetrics`: `textAnswersCount` and `averageLength` for text versions.
    - `ratingMetrics` & `ratingScales`: Scale bounds, average rating, and score distributions for rating versions.
-4. **Option Renaming and Deleted Option Tracking**: Choice analytics track historical label changes via `historicalLabels`. If an option's label was edited after submission (e.g., "Deep Purple" renamed to "Purple"), the option entry displays the current label while including `["Deep Purple"]` in `historicalLabels`. If an option was deleted from the question definition, it remains present in analytics with its historical count, label, and value.
-5. **Respondent Denominator**: Percentages are calculated based on **distinct respondents who actually answered the question**, not raw answer rows. Multiple answer rows from the same response (e.g. concurrent or multi-selection answers) are deduplicated per respondent.
-6. **Multiple-Choice Percentages**: Calculated as `distinctRespondentsWhoSelectedOption / answeredRespondents * 100`. The sum across options can legitimately exceed 100%.
-7. **Legacy / Unverified Answers**: Answers submitted before snapshot capabilities were introduced without reliable scale records (where `validationRulesSnapshot` is `null`) are classified as unverified and excluded from verified scale averages.
-8. **Effective Date Range Transparency**: Both `startDate` and `endDate` are returned as validated ISO strings reflecting the exact effective filter applied to the database, even when omitted by the caller (defaulting to the 30-day window).
-9. **Privacy Protection**: Open-ended text metrics provide `textAnswersCount` and `averageLength` without leaking raw respondent text or PII.
+5. **Option Renaming, Deleted Options & Malformed JSONB Safety**: Choice analytics track historical label changes via `historicalLabels` and retain deleted option values with their historical counts. Multiple-choice JSONB arrays (`selectedOptions` / `jsonValue`) are safely flattened in PostgreSQL using `jsonb_typeof(...) = 'array'` and `jsonb_array_length(...) > 0` guards before calling `jsonb_array_elements`, protecting against malformed non-array or null JSON values.
+6. **Respondent Denominator**: Percentages are calculated based on **distinct respondents who actually answered the question**, not raw answer rows. Duplicate answer rows from the same response and duplicate selections within a respondent's answer are deduplicated per respondent.
+7. **Multiple-Choice Percentages**: Calculated as `distinctRespondentsWhoSelectedOption / answeredRespondents * 100`. The sum across options can legitimately exceed 100%.
+8. **Legacy / Unverified Answers**: Answers submitted before snapshot capabilities were introduced without reliable scale records (where `validationRulesSnapshot` is `null` or malformed) are classified as unverified and excluded from verified scale averages.
+9. **Date-Range Protection (365-Day Maximum) & Effective Window Transparency**:
+   - The effective date range (`effectiveEnd - effectiveStart`) is capped at **365 days**.
+   - Supplying both dates exceeding 365 days, or supplying only `startDate` older than 365 days from the current time, is rejected with `400 Bad Request`.
+   - Supplying only `endDate` uses a 30-day window ending on `endDate`; omitting both dates uses a default 30-day window ending now.
+   - Both `startDate` and `endDate` are returned as validated ISO strings reflecting the exact effective filter applied to the database.
+10. **Privacy Protection**: Open-ended text metrics provide `textAnswersCount` and `averageLength` without leaking raw respondent text or PII.
 
 #### Query Parameters
 - `formId` *(REQUIRED, UUID)*: The unique identifier of the form. Returns `404 Not Found` if form does not belong to tenant.
-- `startDate` *(optional, string)*: ISO-8601 start date.
-- `endDate` *(optional, string)*: ISO-8601 end date.
+- `startDate` *(optional, string)*: ISO-8601 start date (maximum effective window: **365 days**).
+- `endDate` *(optional, string)*: ISO-8601 end date (maximum effective window: **365 days**).
 
 #### Example Response
 ```json
@@ -412,8 +417,9 @@ To guarantee that historical responses remain permanently interpretable and immu
 
 ## 5. Database-Side SQL Aggregation & High-Volume Performance
 
-When running against a live PostgreSQL database, `AnalyticsService` delegates aggregations to PostgreSQL via `$queryRaw` executed directly within `withTenantContext(companyId)`:
+When running against a live PostgreSQL database, `AnalyticsService` delegates aggregations to PostgreSQL via parameterized tagged-template `$queryRaw` executed directly within `withTenantContext(companyId)`:
 1. **Overview & Ratings SQL Aggregations**: Response counts, rating sums, average ratings, and discrete score distributions are grouped and aggregated in the database engine using SQL `GROUP BY` and standard aggregation functions.
 2. **Trend Series SQL Bucketing**: Daily, weekly, and monthly submission counts and scale-specific rating sums are aggregated per bucket in the database before zero-filling gaps in memory.
-3. **Forms Directory Sorting**: Paginated form listings with computed metrics (`responseCount`, `latestResponseAt`) are queried and ordered via SQL `ORDER BY ... LIMIT ... OFFSET`, ensuring bounded memory usage even for tenants with hundreds of thousands of feedback responses.
-4. **Transparent In-Memory Fallback**: When PostgreSQL is unavailable (such as in lightweight unit and component test environments), an in-memory aggregation fallback runs identical logic against the tenant store, ensuring complete test coverage without requiring live database containers.
+3. **Question-Level SQL Aggregation**: `GET /analytics/questions` deduplicates answer rows per `(questionId, responseId)` via `DISTINCT ON` ordered deterministically by `(createdAt ASC, id ASC)`, aggregates text lengths, verified rating distributions, single-choice options, safely flattened multiple-choice JSONB arrays (`GROUPING SETS` with `jsonb_typeof` guards), and yes/no counts in PostgreSQL without materializing individual `FeedbackAnswer` rows in Node.js.
+4. **Forms Directory Sorting**: Paginated form listings with computed metrics (`responseCount`, `latestResponseAt`) are queried and ordered via SQL `ORDER BY ... LIMIT ... OFFSET`, ensuring bounded memory usage even for tenants with hundreds of thousands of feedback responses.
+5. **Transparent In-Memory Fallback**: When PostgreSQL is unavailable (such as in lightweight unit and component test environments), an in-memory aggregation fallback runs identical logic against the tenant store, ensuring complete test coverage without requiring live database containers.
